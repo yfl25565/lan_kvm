@@ -32,6 +32,8 @@ python3 lan_kvm.py
 | `Scroll Lock` | 依序輪流切換 |
 | `Ctrl+Alt+B` | 目前（或上次）操控的那台，在 Wi-Fi 與藍牙之間切換 |
 
+切換連線方式時，兩台都會跳桌面通知（使用 `notify-send`）。
+
 ## 背景執行
 
 把配對密碼寫進 `~/.config/lan_kvm/password`（建議 `chmod 600`），然後：
@@ -74,4 +76,4 @@ systemctl --user restart lan-kvm.service
 
 ## 狀態
 
-藍牙功能目前只做過模擬測試，還沒有在兩台實體電腦之間驗證過。
+兩台實體電腦已成功從 Wi-Fi 切到藍牙。藍牙下的操作流暢度與斷線切回還沒有完整驗證。

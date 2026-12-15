@@ -23,6 +23,7 @@ import argparse
 import errno
 import hashlib
 import hmac
+import html
 import json
 import math
 import os
@@ -32,6 +33,7 @@ import select
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -209,6 +211,25 @@ def bt_connect(address):
     return s
 
 
+def desktop_notify(title, body, log=print):
+    """在這台電腦跳桌面通知。背景模式沒有視窗，切換連線方式時只寫紀錄使用者看不到。
+
+    用 notify-send 而不是 GTK：背景服務不必載入圖形函式庫，也不需要 DISPLAY。
+    在另一條執行緒執行，通知服務沒回應時才不會卡住鍵盤滑鼠。
+    """
+    def work():
+        try:
+            # 內文可能被當成標記語言解析，而電腦名稱是對方給的，所以要跳脫；
+            # transient：看過就好，不要堆在通知中心
+            subprocess.run(["notify-send", "-a", "LAN KVM", "-i", "input-keyboard",
+                            "-h", "int:transient:1", "--", title, html.escape(body, quote=False)],
+                           check=True, timeout=5, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as ex:
+            log(f"ℹ️ 無法顯示桌面通知（{type(ex).__name__}），不影響連線")
+    threading.Thread(target=work, daemon=True).start()
+
+
 # ─────────────────────────── 被控端 ───────────────────────────
 
 class KvmServer:
@@ -223,6 +244,7 @@ class KvmServer:
         self.running = False
         self.lock = threading.Lock()
         self.clients = {}          # conn -> 顯示名稱
+        self.last_link = {}        # 控制端名稱 -> 上次用的連線方式，用來看出對方換了連線方式
         self.kbd = self.mouse = None
         self.tcp = self.udp = self.bt = None
 
@@ -338,10 +360,12 @@ class KvmServer:
             send_json(conn, {"type": "result", "ok": True, "links": {
                 "wifi": [i for i in local_ips() if not i.startswith("127.")],
                 "bt": bt_local_address() if self.bt else None}})
-            peer = f"{msg.get('name') or '?'}（{link_name(ip)} {ip}）"
+            name = str(msg.get("name") or "?")
+            peer = f"{name}（{link_name(ip)} {ip}）"
             self.clients[conn] = peer
             registered = True
             self.log(f"✅ {peer} 已連線，現在可以操控這台電腦")
+            self._notify_link_change(name, link_name(ip))
             self.on_status()
             conn.settimeout(SERVER_TIMEOUT)
             self._pump(conn, f, held)
@@ -360,6 +384,15 @@ class KvmServer:
             if registered:
                 self.log(f"👋 {peer} 已離線")
                 self.on_status()
+
+    def _notify_link_change(self, name, link):
+        """協定沒有「要換連線方式」的訊息（舊版也不會送），所以比對同一台上次用的方式。
+        第一次連線和同一種方式的自動重連不通知，免得網路不穩時一直跳。"""
+        with self.lock:
+            old, self.last_link[name] = self.last_link.get(name), link
+        if old and old != link:
+            self.log(f"🔄 {name} 的連線方式從{old}改成{link}")
+            desktop_notify(f"已改用{link}", f"{name} 現在用{link}操控這台電腦（原本是{old}）", self.log)
 
     def _pump(self, conn, f, held):
         dirty = set()
@@ -718,6 +751,7 @@ class Controller:
                 target.close()        # 對方會自動放開舊連線還按著的鍵
             threading.Thread(target=self._watch_target, args=(new,), daemon=True).start()
             self.log(f"✅ {new.name}：已改用{other}（{new.host}）")
+            desktop_notify(f"已改用{other}", f"和 {new.name} 的連線已換成{other}", self.log)
             self.on_change()
         finally:
             with self.lock:
@@ -739,14 +773,18 @@ class Controller:
                     self.switch_link(target)
                 except RuntimeError as ex:
                     self.log(f"⚠️ {ex}")
+                    # 只有快捷鍵在這裡通知；視窗的按鈕失敗時已經會跳錯誤視窗
+                    desktop_notify("無法切換連線方式", str(ex), self.log)
             threading.Thread(target=work, daemon=True).start()
             return
         hosts = self._other_hosts(self.links[key], self.chosen[key]) if key in self.fixed_hosts else []
         if hosts:
             self.chosen[key] = hosts[0]
             self.log(f"🔄 {key} 目前離線，之後改用{link_name(hosts[0])}（{hosts[0]}）重連")
+            desktop_notify(f"之後改用{link_name(hosts[0])}", f"{key} 目前離線，會改用{link_name(hosts[0])}重連", self.log)
         else:
             self.log("⚠️ 那台電腦目前沒有連線，無法切換連線方式")
+            desktop_notify("無法切換連線方式", "那台電腦目前沒有連線", self.log)
 
     def disconnect(self, target):
         self._lost(target, "已中斷連線", quiet=False)
