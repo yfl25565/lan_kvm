@@ -13,6 +13,7 @@ LAN KVM —— 透過區網（Wi-Fi）或藍牙，用快捷鍵切換去操控其
   用藍牙前，兩台要先在系統的藍牙設定裡配對一次。
 
 不開視窗、只當被控端：  python3 lan_kvm.py --server --password 你的密碼
+  加上 --ac-only        只有插電時才開放，用電池時暫停（筆電省電用）
 不開視窗、只當控制端：  python3 lan_kvm.py --connect 位址1 位址2 …（IP 或藍牙位址，斷線會自動重連）
 
 需要 python3-evdev 與 GTK3（python3-gi）；第一次使用請先執行 setup.sh 設定權限。
@@ -1463,27 +1464,64 @@ def log_line(msg):
     print(time.strftime("%H:%M:%S ") + msg, flush=True)
 
 
-def wait_for_signal():
-    """等到 Ctrl+C 或 systemd 送 SIGTERM。"""
+POWER_SUPPLY_DIR = "/sys/class/power_supply"
+POWER_CHECK_INTERVAL = 2.0
+
+
+def on_ac_power(base=POWER_SUPPLY_DIR):
+    """現在是不是插電。讀核心提供的狀態，和 TLP 用的是同一個來源，不需要 root，也不依賴 TLP。"""
+    online = {"Mains": [], "USB": []}
+    try:
+        names = os.listdir(base)
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            with open(os.path.join(base, name, "type")) as f:
+                kind = f.read().strip()
+            if kind in online:
+                with open(os.path.join(base, name, "online")) as f:
+                    online[kind].append(f.read().strip() != "0")
+        except OSError:
+            continue                  # 讀取時裝置剛好消失
+    # 有 Mains 就只看它：它代表整台電腦有沒有外接電源，USB-C 充電也算在內。
+    # 沒有 Mains 的機型才看各個 USB 埠；兩種都沒有（桌機）就當作一直插著電。
+    states = online["Mains"] or online["USB"]
+    return any(states) if states else True
+
+
+def run_headless_server(password, ac_only=False):
+    """ac_only：用電池時整個停掉（網路埠、藍牙、虛擬鍵鼠都關），插電再開。
+    在程式裡判斷而不是用 udev 或 TLP 的掛勾啟停服務，就不需要 sudo 改系統設定。"""
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    while not stop.wait(1):
-        pass
-
-
-def run_headless_server(password):
     srv = KvmServer(password, log=log_line)
-    while True:
-        try:
-            srv.start()
-            break
-        except RuntimeError as ex:
-            # 開機時網路或 uinput 可能還沒好，等一下再試
-            log_line(f"啟動失敗，5 秒後重試：{ex}")
-            time.sleep(5)
-    log_line("背景被控端執行中（Ctrl+C 結束）")
-    wait_for_signal()
+    paused = False
+    while not stop.is_set():
+        allowed = not ac_only or on_ac_power()
+        if allowed != (not paused):
+            # 等一下再確認一次，插頭接觸不良或換插座時才不會一直開開關關
+            if stop.wait(POWER_CHECK_INTERVAL) or on_ac_power() != allowed:
+                continue
+            paused = not allowed
+            if paused:
+                log_line("🔋 改用電池，LAN KVM 暫停（插電後自動恢復）")
+                srv.stop()            # 控制端會發現斷線，自動切回它的本機
+                desktop_notify("LAN KVM 已暫停", "目前使用電池，插電後會自動恢復", log_line)
+            else:
+                log_line("🔌 已插電，LAN KVM 恢復")
+                desktop_notify("LAN KVM 已恢復", "已插電，可以再次操控這台電腦", log_line)
+        if not paused and not srv.running:
+            try:
+                srv.start()
+                log_line("背景被控端執行中（Ctrl+C 結束）")
+            except RuntimeError as ex:
+                # 開機時網路或 uinput 可能還沒好，等一下再試
+                log_line(f"啟動失敗，5 秒後重試：{ex}")
+                stop.wait(5)
+                continue
+        stop.wait(POWER_CHECK_INTERVAL)
     srv.stop()
 
 
@@ -1555,11 +1593,15 @@ def main():
     mode.add_argument("--server", action="store_true", help="背景被控端（不開視窗）")
     mode.add_argument("--connect", nargs="+", metavar="位址",
                       help="背景控制端：自動連線到這些電腦（IP 或藍牙位址，不開視窗，斷線會自動重連）")
+    ap.add_argument("--ac-only", action="store_true",
+                    help="搭配 --server：只有插電時才開放，用電池時暫停")
     ap.add_argument("--password", help="配對密碼")
     ap.add_argument("--password-file", help=f"從檔案讀配對密碼（預設 {PASSWORD_FILE}）")
     args = ap.parse_args()
+    if args.ac_only and not args.server:
+        ap.error("--ac-only 只能搭配 --server 使用")
     if args.server:
-        run_headless_server(load_password(args, "設定配對密碼："))
+        run_headless_server(load_password(args, "設定配對密碼："), args.ac_only)
     elif args.connect:
         run_headless_client(args.connect, load_password(args, "配對密碼："))
     else:
