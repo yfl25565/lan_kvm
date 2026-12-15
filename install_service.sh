@@ -2,6 +2,7 @@
 # 讓 LAN KVM 登入後自動在背景執行（systemd 使用者服務，不需要 sudo）
 #
 #   被控端（例如筆電）：   bash install_service.sh server
+#   被控端，插電才開放：   bash install_service.sh server --ac-only
 #   控制端（例如桌機）：   bash install_service.sh client 192.168.1.23 [其他位址…]
 #   移除自動啟動：         bash install_service.sh remove
 #   看狀態 / 紀錄：        bash install_service.sh status
@@ -16,7 +17,12 @@ MODE="${1:-}"
 
 case "$MODE" in
   server)
-    ARGS="--server"; DESC="被控端" ;;
+    ARGS="--server"; DESC="被控端"
+    case "${2:-}" in
+      "") ;;
+      --ac-only) ARGS="--server --ac-only"; DESC="被控端（插電才開放）" ;;
+      *) echo "不認得的選項：$2"; exit 1 ;;
+    esac ;;
   client)
     shift
     [ $# -ge 1 ] || { echo "請給要控制的電腦位址（IP 或藍牙位址），例如：bash install_service.sh client 192.168.1.23"; exit 1; }
@@ -29,7 +35,7 @@ case "$MODE" in
     systemctl --user status lan-kvm.service --no-pager || true
     echo; journalctl --user -u lan-kvm.service -n 30 --no-pager; exit 0 ;;
   *)
-    sed -n '2,7p' "$0"; exit 1 ;;
+    sed -n '2,8p' "$0"; exit 1 ;;
 esac
 
 mkdir -p "$CONF" "$UNIT_DIR"

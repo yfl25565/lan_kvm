@@ -46,6 +46,12 @@ python3 lan_kvm.py --server
 python3 lan_kvm.py --connect 192.168.1.23 AA:BB:CC:DD:EE:FF
 ```
 
+筆電可以加上 `--ac-only`，只有插電時才開放控制；用電池時會關掉連線和虛擬鍵鼠，插電後自動恢復：
+
+```bash
+python3 lan_kvm.py --server --ac-only
+```
+
 `--connect` 可填 IP 或藍牙位址，斷線會自動重連。重連時沿用目前選的連線方式，不會自動換成另一種。
 
 ### 登入後自動啟動
@@ -54,6 +60,10 @@ python3 lan_kvm.py --connect 192.168.1.23 AA:BB:CC:DD:EE:FF
 
 ```bash
 bash install_service.sh server
+```
+
+```bash
+bash install_service.sh server --ac-only
 ```
 
 ```bash
