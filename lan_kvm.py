@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LAN KVM —— 透過區網（Wi-Fi）或藍牙，用快捷鍵切換去操控其他 Linux 電腦的鍵盤滑鼠。
+LAN KVM —— 透過區網，用快捷鍵切換去操控其他 Linux 電腦的鍵盤滑鼠。
 
   被控端：打開「讓別台控制我」分頁 → 設一組配對密碼 → 按「開始」
   控制端：打開「控制別台電腦」分頁 → 搜尋 → 輸入密碼 → 連線
           Ctrl+Alt+1..9  切到第 N 台；已經在第 N 台時，再按一次切回本機
           Ctrl+Alt+0     直接回到本機
           Scroll Lock    依序輪流切換（本機 → 第1台 → 第2台 → … → 本機）
-          Ctrl+Alt+B     目前（或上次）操控的那台，在 Wi-Fi 與藍牙之間切換
-
-  用藍牙前，兩台要先在系統的藍牙設定裡配對一次。
 
 不開視窗、只當被控端：  python3 lan_kvm.py --server --password 你的密碼
   加上 --ac-only        只有插電時才開放，用電池時暫停（筆電省電用）
-不開視窗、只當控制端：  python3 lan_kvm.py --connect 位址1 位址2 …（IP 或藍牙位址，斷線會自動重連）
+不開視窗、只當控制端：  python3 lan_kvm.py --connect IP1 IP2 …（斷線會自動重連）
 
 需要 python3-evdev 與 GTK3（python3-gi）；第一次使用請先執行 setup.sh 設定權限。
 支援 X11 與 Wayland（直接讀寫 Linux 輸入裝置 /dev/input 與 /dev/uinput）。
@@ -28,7 +25,6 @@ import html
 import json
 import math
 import os
-import re
 import secrets
 import select
 import signal
@@ -48,11 +44,11 @@ except ImportError:
 
 # ─────────────────────────── 共用設定 ───────────────────────────
 
-# 連線協定（Wi-Fi 與藍牙相同；改協定時要顧到新舊版互連）：
+# 連線協定（改協定時要顧到新舊版互連）：
 #   1. 被控端 → hello（含一次性 nonce）；控制端 → auth（用密碼對 nonce 算 HMAC）；被控端 → result
-#      前三則都是一行 JSON。result 的 links 帶對方的 Wi-Fi IP 與藍牙位址，舊版沒有這個欄位。
+#      前三則都是一行 JSON。有藍牙功能的舊版會在 result 多帶 links，現在不用，收到就忽略。
 #   2. 之後控制端連續送 EVT（8 bytes）事件。HEARTBEAT_TYPE 是心跳，被控端會原樣回傳；
-#      舊版不會回傳，所以只有藍牙（兩邊必為新版）用「沒有回應」判斷斷線。
+#      很舊的版本不會回傳，所以控制端不能用「沒有回應」判斷斷線，而是靠 TCP_USER_TIMEOUT。
 APP_ID = "lankvm"
 PROTOCOL_VERSION = 1
 TCP_PORT = 24800
@@ -65,11 +61,6 @@ HEARTBEAT_INTERVAL = 2.0
 WIFI_AWAKE_INTERVAL = 0.05           # 正在用 Wi-Fi 操控時的心跳間隔，讓對方的無線網卡不要進入省電
 SERVER_TIMEOUT = 8.0
 LINK_TIMEOUT = 5.0                   # 控制端：送出的資料超過這麼久沒被對方收到，就當作斷線
-BT_CHANNEL = 24                      # 藍牙 RFCOMM 固定頻道
-BT_LINK_TIMEOUT = 6.0                # 控制端：藍牙超過這麼久沒有心跳回應，就當作斷線
-BT_SEND_INTERVAL = 0.008             # 藍牙最快多久送一次（期間的滑鼠移動會合併）
-BT_ADDR_RE = re.compile(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
-SOL_BLUETOOTH, BT_SECURITY, BT_SECURITY_MEDIUM = 274, 4, 2   # Linux <bluetooth/bluetooth.h>
 HOSTNAME = socket.gethostname()
 
 SETUP_HINT = (
@@ -133,88 +124,8 @@ def local_ips():
     return ips or ["127.0.0.1"]
 
 
-# ─────────────────────────── 藍牙 ───────────────────────────
-
-def is_bt(address):
-    return BT_ADDR_RE.fullmatch(address) is not None
-
-
-def link_name(address):
-    return "藍牙" if is_bt(address) else "Wi-Fi"
-
-
-def normalize_address(address):
-    address = address.strip()
-    return address.upper() if is_bt(address) else address
-
-
-def bluez_objects(interface):
-    """向系統藍牙服務（BlueZ）查詢；沒有藍牙就回傳空清單。"""
-    try:
-        from gi.repository import Gio
-        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-        objects = bus.call_sync("org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
-                                "GetManagedObjects", None, None, Gio.DBusCallFlags.NONE,
-                                3000, None).unpack()[0]
-    except Exception:   # 沒裝 gi、沒有藍牙服務、逾時…都視為沒有藍牙
-        return []
-    return [ifaces[interface] for ifaces in objects.values() if interface in ifaces]
-
-
-def bt_local_address():
-    for a in bluez_objects("org.bluez.Adapter1"):
-        if a.get("Powered"):
-            return a["Address"].upper()
-    return None
-
-
-def bt_paired_computers():
-    """已配對的電腦 [(名稱, 藍牙位址), ...]，略過耳機、手機等其他類型。"""
-    found = []
-    for d in bluez_objects("org.bluez.Device1"):
-        major = (d.get("Class", 0) >> 8) & 0x1F
-        if d.get("Paired") and major in (0, 1):   # 0 = 未知，1 = 電腦
-            found.append((d.get("Alias") or d["Address"], d["Address"].upper()))
-    return sorted(found, key=lambda x: x[0].lower())
-
-
-def bt_socket():
-    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
-    try:
-        # 要求配對過並加密
-        s.setsockopt(SOL_BLUETOOTH, BT_SECURITY, struct.pack("BB", BT_SECURITY_MEDIUM, 0))
-    except OSError:
-        s.close()
-        raise
-    return s
-
-
-def bt_listen():
-    s = bt_socket()
-    try:
-        s.bind((socket.BDADDR_ANY, BT_CHANNEL))
-        s.listen(2)
-        s.settimeout(0.5)
-    except OSError:
-        s.close()
-        raise
-    return s
-
-
-def bt_connect(address):
-    s = bt_socket()
-    try:
-        s.settimeout(15)
-        s.connect((address, BT_CHANNEL))
-        s.settimeout(5)
-    except OSError:
-        s.close()
-        raise
-    return s
-
-
 def desktop_notify(title, body, log=print):
-    """在這台電腦跳桌面通知。背景模式沒有視窗，切換連線方式時只寫紀錄使用者看不到。
+    """在這台電腦跳桌面通知。背景模式沒有視窗，只寫紀錄使用者看不到。
 
     用 notify-send 而不是 GTK：背景服務不必載入圖形函式庫，也不需要 DISPLAY。
     在另一條執行緒執行，通知服務沒回應時才不會卡住鍵盤滑鼠。
@@ -246,9 +157,8 @@ class KvmServer:
         self.running = False
         self.lock = threading.Lock()
         self.clients = {}          # conn -> 顯示名稱
-        self.last_link = {}        # 控制端名稱 -> 上次用的連線方式，用來看出對方換了連線方式
         self.kbd = self.mouse = None
-        self.tcp = self.udp = self.bt = None
+        self.tcp = self.udp = None
 
     def start(self):
         try:
@@ -271,22 +181,15 @@ class KvmServer:
         except OSError as ex:
             self.stop()
             raise RuntimeError(f"無法開啟網路埠 {TCP_PORT}/{UDP_PORT}：{ex}\n是不是已經有另一個 LAN KVM 在跑？") from ex
-        try:
-            self.bt = bt_listen()
-            self.log(f"🔵 藍牙已開放連線（頻道 {BT_CHANNEL}，需先配對）")
-        except (OSError, AttributeError) as ex:
-            self.log(f"ℹ️ 藍牙無法使用，只開放 Wi-Fi 連線（{ex}）")
         self.running = True
-        for listener in (self.tcp, self.bt):
-            if listener:
-                threading.Thread(target=self._accept_loop, args=(listener,), daemon=True).start()
+        threading.Thread(target=self._accept_loop, args=(self.tcp,), daemon=True).start()
         threading.Thread(target=self._discover_loop, daemon=True).start()
         self.log(f"🟢 被控端已啟動：{HOSTNAME}（{', '.join(local_ips())}），等待連線…")
 
     def stop(self):
         was_running = self.running
         self.running = False
-        for s in (self.tcp, self.udp, self.bt):
+        for s in (self.tcp, self.udp):
             if s:
                 try:
                     s.close()
@@ -344,8 +247,7 @@ class KvmServer:
         peer = ip
         registered = False
         try:
-            if not is_bt(ip):
-                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.settimeout(10)
             f = conn.makefile("rb")
             nonce = secrets.token_hex(16)
@@ -358,16 +260,11 @@ class KvmServer:
                 send_json(conn, {"type": "result", "ok": False, "error": "配對密碼錯誤"})
                 self.log(f"⛔ {ip} 嘗試連線，但密碼錯誤")
                 return
-            # 告訴控制端兩種連線方式的位址，之後才能切換
-            send_json(conn, {"type": "result", "ok": True, "links": {
-                "wifi": [i for i in local_ips() if not i.startswith("127.")],
-                "bt": bt_local_address() if self.bt else None}})
-            name = str(msg.get("name") or "?")
-            peer = f"{name}（{link_name(ip)} {ip}）"
+            send_json(conn, {"type": "result", "ok": True})
+            peer = f"{msg.get('name') or '?'}（{ip}）"
             self.clients[conn] = peer
             registered = True
             self.log(f"✅ {peer} 已連線，現在可以操控這台電腦")
-            self._notify_link_change(name, link_name(ip))
             self.on_status()
             conn.settimeout(SERVER_TIMEOUT)
             self._pump(conn, f, held)
@@ -386,15 +283,6 @@ class KvmServer:
             if registered:
                 self.log(f"👋 {peer} 已離線")
                 self.on_status()
-
-    def _notify_link_change(self, name, link):
-        """協定沒有「要換連線方式」的訊息（舊版也不會送），所以比對同一台上次用的方式。
-        第一次連線和同一種方式的自動重連不通知，免得網路不穩時一直跳。"""
-        with self.lock:
-            old, self.last_link[name] = self.last_link.get(name), link
-        if old and old != link:
-            self.log(f"🔄 {name} 的連線方式從{old}改成{link}")
-            desktop_notify(f"已改用{link}", f"{name} 現在用{link}操控這台電腦（原本是{old}）", self.log)
 
     def _pump(self, conn, f, held):
         dirty = set()
@@ -473,48 +361,14 @@ def discover(timeout=1.5):
     return sorted(((name, ip) for ip, name in found.items()), key=lambda x: x[0].lower())
 
 
-def merge_moves(payloads):
-    """把連續的滑鼠移動加總成一次；按鍵、滾輪等其他事件原樣保留，順序不變。"""
-    out = []
-    dx = dy = 0
-
-    def flush():
-        nonlocal dx, dy
-        if dx:
-            out.append(EVT.pack(E.EV_REL, E.REL_X, dx))
-        if dy:
-            out.append(EVT.pack(E.EV_REL, E.REL_Y, dy))
-        if dx or dy:
-            out.append(EVT.pack(E.EV_SYN, E.SYN_REPORT, 0))
-        dx = dy = 0
-
-    for payload in payloads:
-        events = list(EVT.iter_unpack(payload))
-        if all(t == E.EV_SYN or (t == E.EV_REL and c in (E.REL_X, E.REL_Y)) for t, c, _v in events):
-            for t, c, v in events:
-                if t == E.EV_REL and c == E.REL_X:
-                    dx += v
-                elif t == E.EV_REL:
-                    dy += v
-        else:
-            flush()
-            out.append(payload)
-    flush()
-    return b"".join(out)
-
-
 class Target:
-    """一台已經配對成功的被控電腦（走 Wi-Fi 或藍牙，看 host 是哪種位址）。"""
+    """一台已經配對成功的被控電腦。"""
 
-    def __init__(self, host, password, key=None, known_links=None):
+    def __init__(self, host, password):
         self.host = host
-        self.key = key or host        # 最初輸入的位址；換連線方式後也不變
-        self.password = password      # 切換連線方式時要重新驗證
-        self.bt = is_bt(host)
-        sock = bt_connect(host) if self.bt else socket.create_connection((host, TCP_PORT), timeout=5)
+        sock = socket.create_connection((host, TCP_PORT), timeout=5)
         try:
-            if not self.bt:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             f = sock.makefile("rb")
             hello = read_json(f)
             if hello.get("app") != APP_ID or "nonce" not in hello:
@@ -524,63 +378,22 @@ class Target:
             if not res.get("ok"):
                 raise PermissionError(res.get("error") or "配對失敗")
             sock.settimeout(3)
-            if not self.bt:
-                # 網路斷掉時 TCP 預設會重試十幾分鐘；搭配定時心跳，讓系統在幾秒內就回報斷線
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, int(LINK_TIMEOUT * 1000))
+            # 網路斷掉時 TCP 預設會重試十幾分鐘；搭配定時心跳，讓系統在幾秒內就回報斷線
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, int(LINK_TIMEOUT * 1000))
         except BaseException:
             sock.close()
             raise
         self.name = hello.get("name") or host
-        self.links = self._merge_links(res.get("links") or {}, known_links or {})
         self.sock = sock
         self.send_lock = threading.Lock()
         self.closed = False
-        if self.bt:
-            self.queue = []
-            self.queued = threading.Condition()
-            threading.Thread(target=self._bt_sender, daemon=True).start()
-
-    def _merge_links(self, reported, known):
-        """這台電腦的 Wi-Fi IP（可能多個）與藍牙位址，確定能用的排前面。"""
-        wifi = ([] if self.bt else [self.host]) + known.get("wifi", []) + (reported.get("wifi") or [])
-        return {"wifi": list(dict.fromkeys(wifi)),
-                "bt": self.host if self.bt else reported.get("bt") or known.get("bt")}
 
     def send(self, payload):
-        if self.bt:
-            with self.queued:
-                self.queue.append(payload)
-                self.queued.notify()
-            return
         with self.send_lock:
             self.sock.sendall(payload)
 
-    def _bt_sender(self):
-        """藍牙頻寬小：累積一小段時間再送，避免高回報率滑鼠塞車造成延遲。"""
-        while True:
-            with self.queued:
-                while not self.queue and not self.closed:
-                    self.queued.wait()
-                if self.closed:
-                    return
-                payloads, self.queue = self.queue, []
-            try:
-                data = merge_moves(payloads)
-                if data:
-                    self.sock.sendall(data)
-            except OSError:
-                try:
-                    self.sock.shutdown(socket.SHUT_RDWR)   # 讓 _watch_target 發現並處理斷線
-                except OSError:
-                    pass
-                return
-            time.sleep(BT_SEND_INTERVAL)
-
     def close(self):
         self.closed = True
-        if self.bt:
-            with self.queued:
-                self.queued.notify()
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -647,7 +460,7 @@ class Controller:
     """讀本機的鍵盤滑鼠；切到遠端時獨佔（grab）它們，並把事件送過去。
 
     執行緒：_input_loop 讀裝置並送事件、_heartbeat_loop 送心跳、每台電腦一條 _watch_target
-    偵測斷線；連線與切換方式在呼叫者的背景執行緒。targets／active／devices 的修改都要拿 self.lock，
+    偵測斷線；連線在呼叫者的背景執行緒。targets／active／devices 的修改都要拿 self.lock，
     而且拿著 lock 時不能做連線這類會等待的事，否則本機鍵鼠會卡住。
     """
 
@@ -659,12 +472,8 @@ class Controller:
         self.on_change = on_change
         self.targets = []
         self.fixed_hosts = []         # 有設定時，快捷鍵編號固定照這個順序，不受離線影響
-        self.links = {}               # key -> 已知的 Wi-Fi／藍牙位址
-        self.chosen = {}              # key -> 目前選用的位址（斷線重連時沿用）
-        self.last_key = None          # 上次操控的電腦
-        self.switching = set()        # 正在換連線方式的 key
         self.active = None            # None = 本機
-        self.pending = None           # 等按鍵都放開後才切換：數字、"next"、"link"，
+        self.pending = None           # 等按鍵都放開後才切換：數字、"next"，
                                       # 或 ("toggle", N) = 快捷鍵的 Ctrl+Alt+N
         self.swallowed = set()
         self.devices = {}             # path -> DeviceState
@@ -686,108 +495,24 @@ class Controller:
         threading.Thread(target=self._input_loop, daemon=True).start()
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
 
-    def connect(self, host, password, key=None):
+    def connect(self, host, password):
         self.ensure_input()
-        host = normalize_address(host)
-        key = key or host
+        host = host.strip()
         for t in list(self.targets):
-            if t.key == key or host in t.links["wifi"] or host == t.links["bt"]:
-                raise RuntimeError(f"已經連線到 {t.name}（{link_name(t.host)} {t.host}）")
-        target = Target(host, password, key, self.links.get(key))
+            if t.host == host:
+                raise RuntimeError(f"已經連線到 {t.name}（{t.host}）")
+        target = Target(host, password)
         with self.lock:
-            if any(t.key == key for t in self.targets):
+            if any(t.host == host for t in self.targets):
                 target.close()
                 raise RuntimeError(f"已經連線到 {target.name}")
             self.targets.append(target)
-            self._remember(target)
             n = self._number(target)
         threading.Thread(target=self._watch_target, args=(target,), daemon=True).start()
         hk = f"Ctrl+Alt+{n}" if n <= 9 else "Scroll Lock 輪流"
-        self.log(f"🔗 已用{link_name(host)}連線 {target.name}（{host}），按 {hk} 切過去")
+        self.log(f"🔗 已連線 {target.name}（{host}），按 {hk} 切過去")
         self.on_change()
         return target
-
-    def _remember(self, target):
-        self.links[target.key] = target.links
-        self.chosen[target.key] = target.host
-
-    def switch_link(self, target):
-        """Wi-Fi ⇄ 藍牙。先連好新的才關掉舊的；連不上就維持原本的連線。"""
-        with self.lock:
-            if target.key in self.switching:
-                return
-            self.switching.add(target.key)
-        try:
-            other = "Wi-Fi" if target.bt else "藍牙"
-            hosts = self._other_hosts(target.links, target.host)
-            if not hosts:
-                raise RuntimeError(f"不知道 {target.name} 的{other}位址。\n"
-                                   f"請確認對方的{other}有開，並更新成新版 LAN KVM，再重新連線一次。")
-            self.log(f"🔄 {target.name}：正在改用{other}…")
-            new, error = None, None
-            for host in hosts:
-                try:
-                    new = Target(host, target.password, target.key, target.links)
-                    break
-                except (OSError, ValueError) as ex:
-                    self.log(f"⚠️ {target.name}：{other} {host} 連不上（{ex}）")
-                    error = ex
-            if new is None:
-                hint = "\n請確認兩台已經配對，而且藍牙都開著。" if not target.bt else ""
-                raise RuntimeError(f"{target.name} 無法改用{other}，維持原本的連線（{error}）{hint}")
-            with self.lock:
-                if not self.running:
-                    new.close()
-                    return
-                if target in self.targets:
-                    self.targets[self.targets.index(target)] = new
-                    if self.active is target:
-                        self.active = new
-                        for st in self.devices.values():
-                            st.buf.clear()
-                elif any(t.key == new.key for t in self.targets):
-                    new.close()       # 切換途中舊連線斷了，而且已經自動重連
-                    return
-                else:
-                    self.targets.append(new)
-                self._remember(new)
-                target.close()        # 對方會自動放開舊連線還按著的鍵
-            threading.Thread(target=self._watch_target, args=(new,), daemon=True).start()
-            self.log(f"✅ {new.name}：已改用{other}（{new.host}）")
-            desktop_notify(f"已改用{other}", f"和 {new.name} 的連線已換成{other}", self.log)
-            self.on_change()
-        finally:
-            with self.lock:
-                self.switching.discard(target.key)
-
-    @staticmethod
-    def _other_hosts(links, host):
-        if is_bt(host):
-            return list(links["wifi"])
-        return [links["bt"]] if links["bt"] else []
-
-    def _toggle_link(self):
-        """快捷鍵：切換目前操控（或上次操控）那台的連線方式。"""
-        key = self.active.key if self.active else self.last_key
-        target = next((t for t in self.targets if t.key == key), None)
-        if target:
-            def work():
-                try:
-                    self.switch_link(target)
-                except RuntimeError as ex:
-                    self.log(f"⚠️ {ex}")
-                    # 只有快捷鍵在這裡通知；視窗的按鈕失敗時已經會跳錯誤視窗
-                    desktop_notify("無法切換連線方式", str(ex), self.log)
-            threading.Thread(target=work, daemon=True).start()
-            return
-        hosts = self._other_hosts(self.links[key], self.chosen[key]) if key in self.fixed_hosts else []
-        if hosts:
-            self.chosen[key] = hosts[0]
-            self.log(f"🔄 {key} 目前離線，之後改用{link_name(hosts[0])}（{hosts[0]}）重連")
-            desktop_notify(f"之後改用{link_name(hosts[0])}", f"{key} 目前離線，會改用{link_name(hosts[0])}重連", self.log)
-        else:
-            self.log("⚠️ 那台電腦目前沒有連線，無法切換連線方式")
-            desktop_notify("無法切換連線方式", "那台電腦目前沒有連線", self.log)
 
     def disconnect(self, target):
         self._lost(target, "已中斷連線", quiet=False)
@@ -799,8 +524,8 @@ class Controller:
 
     def _number(self, target):
         """這台電腦的快捷鍵編號（從 1 開始）。"""
-        if target.key in self.fixed_hosts:
-            return self.fixed_hosts.index(target.key) + 1
+        if target.host in self.fixed_hosts:
+            return self.fixed_hosts.index(target.host) + 1
         return self.targets.index(target) + 1
 
     def shutdown(self):
@@ -964,10 +689,10 @@ class Controller:
         if c == E.KEY_SCROLLLOCK:
             self.pending = "next"
             return True
-        if c in NUMBER_KEYS or (c == E.KEY_B and self.last_key):
+        if c in NUMBER_KEYS:
             held = set().union(*(s.pressed for s in self.devices.values()))
             if held & CTRL_KEYS and held & ALT_KEYS:
-                self.pending = ("toggle", NUMBER_KEYS[c]) if c in NUMBER_KEYS else "link"
+                self.pending = ("toggle", NUMBER_KEYS[c])
                 return True
         return False
 
@@ -977,9 +702,6 @@ class Controller:
         if any(st.pressed for st in self.devices.values()):
             return  # 等所有按鍵放開再切，避免某一邊卡住 Ctrl/Alt
         p, self.pending = self.pending, None
-        if p == "link":
-            self._toggle_link()
-            return
         if isinstance(p, tuple):
             # 只有快捷鍵會「再按一次切回」；視窗的「切換過去」按鈕不會，免得按兩下又跳回來
             p = p[1]
@@ -1007,8 +729,6 @@ class Controller:
             if not self._set_grab(target is not None):
                 return                # 只有從本機切出去時會失敗，所以仍然停在本機
             self.active = target
-            if target:
-                self.last_key = target.key
             for st in self.devices.values():
                 st.buf.clear()
                 if st.tp:
@@ -1055,22 +775,15 @@ class Controller:
 
     def _watch_target(self, target):
         """偵測對方關掉程式或斷線。"""
-        last_seen = time.monotonic()
-        reason = "對方已中斷連線"
         while not target.closed and self.running:
             try:
                 r, _, _ = select.select([target.sock], [], [], 1.0)
-                if r:
-                    if not target.sock.recv(64):
-                        break
-                    last_seen = time.monotonic()
+                if r and not target.sock.recv(64):   # 收到的心跳回應直接丟掉
+                    break
             except (OSError, ValueError):
                 break
-            if target.bt and time.monotonic() - last_seen > BT_LINK_TIMEOUT:
-                reason = "藍牙沒有回應"
-                break
         if not target.closed:
-            self._lost(target, reason)
+            self._lost(target, "對方已中斷連線")
 
     def _heartbeat_loop(self):
         beat = EVT.pack(HEARTBEAT_TYPE, 0, 0)
@@ -1078,9 +791,8 @@ class Controller:
         while self.running:
             active = self.active
             # 筆電的無線網卡閒置約 0.1 秒就會省電打盹，之後第一筆輸入最多晚 0.1 秒才到，
-            # 滑鼠一停一動就會一頓一頓。所以操控期間用密集的心跳讓它醒著；
-            # 藍牙頻寬小、沒有這個問題，維持原本的間隔。
-            awake = active is not None and not active.bt
+            # 滑鼠一停一動就會一頓一頓。所以操控期間用密集的心跳讓它醒著。
+            awake = active is not None
             time.sleep(WIFI_AWAKE_INTERVAL if awake else 0.2)
             if time.monotonic() - last_all >= HEARTBEAT_INTERVAL:
                 last_all = time.monotonic()
@@ -1210,23 +922,23 @@ def run_gui():
         def _client_tab(self):
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, border_width=8)
 
-            box.pack_start(self._heading("① 找到電腦（Wi-Fi 或藍牙）"), False, False, 0)
+            box.pack_start(self._heading("① 找到電腦"), False, False, 0)
             row = Gtk.Box(spacing=6)
             self.scan_btn = Gtk.Button(label="🔍 搜尋")
             self.scan_btn.connect("clicked", self.on_scan)
             row.pack_start(self.scan_btn, False, False, 0)
-            row.pack_start(Gtk.Label(label="（對方要先按「開始」；藍牙要先在系統設定配對）", xalign=0), False, False, 0)
+            row.pack_start(Gtk.Label(label="（對方要先按「開始」）", xalign=0), False, False, 0)
             box.pack_start(row, False, False, 0)
 
-            self.found_store = Gtk.ListStore(str, str, str)
-            self.found_view = self._table(self.found_store, ["方式", "電腦名稱", "位址"])
+            self.found_store = Gtk.ListStore(str, str)
+            self.found_view = self._table(self.found_store, ["電腦名稱", "IP"])
             self.found_view.get_selection().connect("changed", self.on_found_selected)
             self.found_view.connect("row-activated", lambda *a: self.on_connect(None))
             box.pack_start(self._scroll(self.found_view, 110), False, True, 0)
 
             grid = Gtk.Grid(column_spacing=6, row_spacing=6)
-            grid.attach(Gtk.Label(label="位址", xalign=1), 0, 0, 1, 1)
-            self.ip_entry = Gtk.Entry(placeholder_text="IP 或藍牙位址，例如 192.168.1.23", hexpand=True)
+            grid.attach(Gtk.Label(label="IP", xalign=1), 0, 0, 1, 1)
+            self.ip_entry = Gtk.Entry(placeholder_text="例如 192.168.1.23", hexpand=True)
             grid.attach(self.ip_entry, 1, 0, 1, 1)
             grid.attach(Gtk.Label(label="配對密碼", xalign=1), 0, 1, 1, 1)
             self.cpw_entry = Gtk.Entry(visibility=False, hexpand=True)
@@ -1240,14 +952,13 @@ def run_gui():
             box.pack_start(self._heading("② 已連線的電腦"), False, False, 0)
             self.status_label = Gtk.Label(xalign=0)
             box.pack_start(self.status_label, False, False, 0)
-            self.conn_store = Gtk.ListStore(str, str, str, str)
-            self.conn_view = self._table(self.conn_store, ["快捷鍵", "電腦名稱", "方式", "位址"])
+            self.conn_store = Gtk.ListStore(str, str, str)
+            self.conn_view = self._table(self.conn_store, ["快捷鍵", "電腦名稱", "IP"])
             self.conn_view.connect("row-activated", lambda *a: self.on_switch(None))
             box.pack_start(self._scroll(self.conn_view, 110), True, True, 0)
 
             row = Gtk.Box(spacing=6)
             for label, cb in (("➡️ 切換過去", self.on_switch), ("🏠 回到本機", self.on_local),
-                              ("🔄 Wi-Fi ⇄ 藍牙", self.on_link),
                               ("❌ 中斷連線", self.on_disconnect)):
                 b = Gtk.Button(label=label)
                 b.connect("clicked", cb)
@@ -1258,7 +969,7 @@ def run_gui():
             tips.set_markup(
                 "<b>快捷鍵</b>（在哪台都能按）：\n"
                 "  <tt>Ctrl+Alt+1…9</tt>  切到第 N 台，再按一次切回本機　　<tt>Ctrl+Alt+0</tt>  直接回本機\n"
-                "  <tt>Scroll Lock</tt>  依序輪流切換　　<tt>Ctrl+Alt+B</tt>  這台改用 Wi-Fi／藍牙\n"
+                "  <tt>Scroll Lock</tt>  依序輪流切換\n"
                 "<small>切過去後，這台的鍵盤滑鼠會「只」控制對方；斷線會自動切回本機。</small>")
             box.pack_start(tips, False, False, 0)
             return box
@@ -1290,9 +1001,8 @@ def run_gui():
             note = Gtk.Label(xalign=0, wrap=True)
             note.set_markup(
                 "<small>控制端輸入相同的配對密碼才能連進來。密碼不會在網路上明文傳送，"
-                "但走 Wi-Fi 時按鍵內容沒有加密，請只在信任的網路使用。\n"
-                "Wi-Fi 和藍牙會同時開放；用藍牙前，兩台要先在系統的藍牙設定裡配對。\n"
-                f"Wi-Fi 使用 TCP {TCP_PORT} 與 UDP {UDP_PORT}（防火牆需放行，setup.sh 會處理 ufw）。</small>")
+                "但按鍵內容沒有加密，請只在信任的網路使用。\n"
+                f"使用 TCP {TCP_PORT} 與 UDP {UDP_PORT}（防火牆需放行，setup.sh 會處理 ufw）。</small>")
             box.pack_start(note, False, False, 0)
             return box
 
@@ -1340,8 +1050,7 @@ def run_gui():
             c = self.controller
             self.conn_store.clear()
             for i, t in enumerate(list(c.targets), 1):
-                self.conn_store.append([f"Ctrl+Alt+{i}" if i <= 9 else "—", t.name,
-                                        link_name(t.host), t.host])
+                self.conn_store.append([f"Ctrl+Alt+{i}" if i <= 9 else "—", t.name, t.host])
             active = c.active
             if active is None:
                 self.status_label.set_markup("目前操控：<b>🏠 本機</b>")
@@ -1378,8 +1087,8 @@ def run_gui():
             self.scan_btn.set_label("搜尋中…")
 
             def work():
-                res = [("Wi-Fi", name, ip) for name, ip in discover()]
-                res += [("藍牙", name, addr) for name, addr in bt_paired_computers()]
+                res = discover()
+
                 def done():
                     self.found_store.clear()
                     for row in res:
@@ -1394,14 +1103,14 @@ def run_gui():
         def on_found_selected(self, sel):
             model, it = sel.get_selected()
             if it is not None:
-                self.ip_entry.set_text(model[it][2])
+                self.ip_entry.set_text(model[it][1])
                 self.cpw_entry.grab_focus()
 
         def on_connect(self, _w):
-            host = normalize_address(self.ip_entry.get_text())
+            host = self.ip_entry.get_text().strip()
             pw = self.cpw_entry.get_text()
             if not host or not pw:
-                self.error("資料不完整", "請輸入對方的位址和配對密碼")
+                self.error("資料不完整", "請輸入對方的 IP 和配對密碼")
                 return
             self.connect_btn.set_sensitive(False)
 
@@ -1414,8 +1123,7 @@ def run_gui():
                 except RuntimeError as ex:
                     self.error("無法連線", str(ex))
                 except OSError as ex:
-                    hint = "\n請確認兩台已經配對、藍牙都開著，而且對方已按「開始」。" if is_bt(host) else ""
-                    self.error("無法連線", f"用{link_name(host)}連不到 {host}\n{ex}{hint}")
+                    self.error("無法連線", f"連不到 {host}\n{ex}")
                 finally:
                     ui(self.connect_btn.set_sensitive, True)
             bg(work)
@@ -1429,19 +1137,6 @@ def run_gui():
 
         def on_local(self, _w):
             self.controller.request_switch(0)
-
-        def on_link(self, _w):
-            _idx, t = self._selected_target()
-            if t is None:
-                self.error("請先選一台", "在「已連線的電腦」清單中點選一台")
-                return
-
-            def work():
-                try:
-                    self.controller.switch_link(t)
-                except RuntimeError as ex:
-                    self.error("無法切換連線方式", str(ex))
-            bg(work)
 
         def on_disconnect(self, _w):
             _idx, t = self._selected_target()
@@ -1514,7 +1209,7 @@ def on_ac_power(base=POWER_SUPPLY_DIR):
 
 
 def run_headless_server(password, ac_only=False):
-    """ac_only：用電池時整個停掉（網路埠、藍牙、虛擬鍵鼠都關），插電再開。
+    """ac_only：用電池時整個停掉（網路埠、虛擬鍵鼠都關），插電再開。
     在程式裡判斷而不是用 udev 或 TLP 的掛勾啟停服務，就不需要 sudo 改系統設定。"""
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -1551,7 +1246,7 @@ def run_headless_server(password, ac_only=False):
 def run_headless_client(hosts, password):
     """背景控制端：自動連線到指定的電腦，斷線會自動重連。
     快捷鍵順序固定：Ctrl+Alt+1 = 第一個 IP，Ctrl+Alt+2 = 第二個 IP…"""
-    hosts = list(dict.fromkeys(normalize_address(h) for h in hosts))
+    hosts = list(dict.fromkeys(h.strip() for h in hosts))
     ctl = Controller(log=log_line)
     ctl.fixed_hosts = hosts
     try:
@@ -1561,20 +1256,20 @@ def run_headless_client(hosts, password):
         sys.exit(1)
     for i, h in enumerate(hosts, 1):
         log_line(f"Ctrl+Alt+{i} → {h}")
-    log_line("同一組再按一次或 Ctrl+Alt+0 → 本機，Scroll Lock → 輪流，Ctrl+Alt+B → 切換 Wi-Fi／藍牙")
+    log_line("同一組再按一次或 Ctrl+Alt+0 → 本機，Scroll Lock → 輪流")
 
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     failed = set()
     while not stop.is_set():
-        connected = {t.key for t in ctl.targets}
+        connected = {t.host for t in ctl.targets}
         for h in hosts:
             if h in connected or stop.is_set():
                 failed.discard(h)
                 continue
             try:
-                ctl.connect(ctl.chosen.get(h, h), password, key=h)
+                ctl.connect(h, password)
                 failed.discard(h)
             except PermissionError as ex:
                 if h not in failed:
@@ -1614,8 +1309,8 @@ def main():
         epilog="背景範例：  lan_kvm.py --server     或     lan_kvm.py --connect 192.168.1.23")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--server", action="store_true", help="背景被控端（不開視窗）")
-    mode.add_argument("--connect", nargs="+", metavar="位址",
-                      help="背景控制端：自動連線到這些電腦（IP 或藍牙位址，不開視窗，斷線會自動重連）")
+    mode.add_argument("--connect", nargs="+", metavar="IP",
+                      help="背景控制端：自動連線到這些電腦（不開視窗，斷線會自動重連）")
     ap.add_argument("--ac-only", action="store_true",
                     help="搭配 --server：只有插電時才開放，用電池時暫停")
     ap.add_argument("--password", help="配對密碼")

@@ -4,8 +4,8 @@
 set -euo pipefail
 
 USER_NAME="${SUDO_USER:-$USER}"
-echo "==> 安裝 python3-evdev、GTK3、藍牙、桌面通知"
-sudo apt-get install -y python3-evdev python3-gi gir1.2-gtk-3.0 bluez libnotify-bin
+echo "==> 安裝 python3-evdev、GTK3、桌面通知"
+sudo apt-get install -y python3-evdev python3-gi gir1.2-gtk-3.0 libnotify-bin
 
 echo "==> 把 $USER_NAME 加入 input 群組（才能讀鍵盤滑鼠）"
 sudo usermod -aG input "$USER_NAME"

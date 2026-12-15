@@ -3,7 +3,7 @@
 #
 #   被控端（例如筆電）：   bash install_service.sh server
 #   被控端，插電才開放：   bash install_service.sh server --ac-only
-#   控制端（例如桌機）：   bash install_service.sh client 192.168.1.23 [其他位址…]
+#   控制端（例如桌機）：   bash install_service.sh client 192.168.1.23 [其他 IP…]
 #   移除自動啟動：         bash install_service.sh remove
 #   看狀態 / 紀錄：        bash install_service.sh status
 set -euo pipefail
@@ -25,7 +25,7 @@ case "$MODE" in
     esac ;;
   client)
     shift
-    [ $# -ge 1 ] || { echo "請給要控制的電腦位址（IP 或藍牙位址），例如：bash install_service.sh client 192.168.1.23"; exit 1; }
+    [ $# -ge 1 ] || { echo "請給要控制的電腦 IP，例如：bash install_service.sh client 192.168.1.23"; exit 1; }
     ARGS="--connect $*"; DESC="控制端 → $*" ;;
   remove)
     systemctl --user disable --now lan-kvm.service 2>/dev/null || true
