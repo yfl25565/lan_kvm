@@ -668,6 +668,7 @@ class Controller:
                                       # 或 ("toggle", N) = 快捷鍵的 Ctrl+Alt+N
         self.swallowed = set()
         self.devices = {}             # path -> DeviceState
+        self.ignored = {}             # path -> 裝置節點識別；看過而且用不到的裝置（見 _scan）
         self.grabbed = False
         self.running = False
         self.lock = threading.RLock()
@@ -823,11 +824,20 @@ class Controller:
         return bool(evdev.list_devices())
 
     def _scan(self):
-        found = {}
+        """找出還沒在用的鍵盤滑鼠。_input_loop 每 2 秒呼叫一次，期間滑鼠事件送不出去，所以一定要快：
+        關閉一個輸入裝置就要好幾毫秒（核心要等所有讀取者結束），每次都把電源鍵、HDMI 音效這些
+        用不到的裝置開了又關，加起來約 0.1 秒，操控時就會固定每 2 秒卡一下。所以看過就記住，不再打開。"""
+        found, seen = {}, {}
         for path in evdev.list_devices():
             if path in self.devices:
                 continue
             try:
+                st = os.stat(path)
+                # 同一個路徑可能拔掉後換成別的裝置，權限也可能晚一點才設好；這兩種情況 ctime 都會變，要重看
+                node = (st.st_ino, st.st_ctime_ns)
+                if self.ignored.get(path) == node:
+                    seen[path] = node
+                    continue
                 dev = evdev.InputDevice(path)
             except OSError:
                 continue
@@ -836,6 +846,8 @@ class Controller:
                 found[path] = DeviceState(dev, kind)
             else:
                 dev.close()
+                seen[path] = node
+        self.ignored = seen           # 已經拔掉的裝置順便忘掉
         return found
 
     def _remove_device(self, st):
