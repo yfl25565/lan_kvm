@@ -61,6 +61,7 @@ VIRTUAL_PREFIX = "LAN-KVM"           # 被控端建立的虛擬裝置名稱開�
 EVT = struct.Struct("!HHi")          # 每個事件：type, code, value
 HEARTBEAT_TYPE = 0xFFFF
 HEARTBEAT_INTERVAL = 2.0
+WIFI_AWAKE_INTERVAL = 0.05           # 正在用 Wi-Fi 操控時的心跳間隔，讓對方的無線網卡不要進入省電
 SERVER_TIMEOUT = 8.0
 LINK_TIMEOUT = 5.0                   # 控制端：送出的資料超過這麼久沒被對方收到，就當作斷線
 BT_CHANNEL = 24                      # 藍牙 RFCOMM 固定頻道
@@ -1060,10 +1061,20 @@ class Controller:
 
     def _heartbeat_loop(self):
         beat = EVT.pack(HEARTBEAT_TYPE, 0, 0)
+        last_all = time.monotonic()
         while self.running:
-            time.sleep(HEARTBEAT_INTERVAL)
-            for t in list(self.targets):
-                self._send(t, beat)
+            active = self.active
+            # 筆電的無線網卡閒置約 0.1 秒就會省電打盹，之後第一筆輸入最多晚 0.1 秒才到，
+            # 滑鼠一停一動就會一頓一頓。所以操控期間用密集的心跳讓它醒著；
+            # 藍牙頻寬小、沒有這個問題，維持原本的間隔。
+            awake = active is not None and not active.bt
+            time.sleep(WIFI_AWAKE_INTERVAL if awake else 0.2)
+            if time.monotonic() - last_all >= HEARTBEAT_INTERVAL:
+                last_all = time.monotonic()
+                for t in list(self.targets):
+                    self._send(t, beat)
+            elif awake and self.active is active:
+                self._send(active, beat)
 
     # ── 觸控板：轉成相對移動、兩指捲動、點一下 = 左鍵 ──
     def _touchpad(self, st, t, c, v):
