@@ -5,8 +5,8 @@ LAN KVM —— 透過區網（Wi-Fi）或藍牙，用快捷鍵切換去操控其
 
   被控端：打開「讓別台控制我」分頁 → 設一組配對密碼 → 按「開始」
   控制端：打開「控制別台電腦」分頁 → 搜尋 → 輸入密碼 → 連線
-          Ctrl+Alt+1..9  切到第 N 台
-          Ctrl+Alt+0     回到本機
+          Ctrl+Alt+1..9  切到第 N 台；已經在第 N 台時，再按一次切回本機
+          Ctrl+Alt+0     直接回到本機
           Scroll Lock    依序輪流切換（本機 → 第1台 → 第2台 → … → 本機）
           Ctrl+Alt+B     目前（或上次）操控的那台，在 Wi-Fi 與藍牙之間切換
 
@@ -628,7 +628,8 @@ class Controller:
         self.last_key = None          # 上次操控的電腦
         self.switching = set()        # 正在換連線方式的 key
         self.active = None            # None = 本機
-        self.pending = None           # 等按鍵都放開後才切換：數字、"next" 或 "link"
+        self.pending = None           # 等按鍵都放開後才切換：數字、"next"、"link"，
+                                      # 或 ("toggle", N) = 快捷鍵的 Ctrl+Alt+N
         self.swallowed = set()
         self.devices = {}             # path -> DeviceState
         self.grabbed = False
@@ -897,7 +898,7 @@ class Controller:
         if c in NUMBER_KEYS or (c == E.KEY_B and self.last_key):
             held = set().union(*(s.pressed for s in self.devices.values()))
             if held & CTRL_KEYS and held & ALT_KEYS:
-                self.pending = NUMBER_KEYS.get(c, "link")
+                self.pending = ("toggle", NUMBER_KEYS[c]) if c in NUMBER_KEYS else "link"
                 return True
         return False
 
@@ -910,6 +911,11 @@ class Controller:
         if p == "link":
             self._toggle_link()
             return
+        if isinstance(p, tuple):
+            # 只有快捷鍵會「再按一次切回」；視窗的「切換過去」按鈕不會，免得按兩下又跳回來
+            p = p[1]
+            if self.active and self._number(self.active) == p:
+                p = 0
         if p == "next":
             order = [None] + sorted(self.targets, key=self._number)
             target = order[(order.index(self.active) + 1) % len(order)]
@@ -1171,7 +1177,7 @@ def run_gui():
             tips = Gtk.Label(xalign=0, wrap=True)
             tips.set_markup(
                 "<b>快捷鍵</b>（在哪台都能按）：\n"
-                "  <tt>Ctrl+Alt+1…9</tt>  切到第 N 台　　<tt>Ctrl+Alt+0</tt>  回到本機\n"
+                "  <tt>Ctrl+Alt+1…9</tt>  切到第 N 台，再按一次切回本機　　<tt>Ctrl+Alt+0</tt>  直接回本機\n"
                 "  <tt>Scroll Lock</tt>  依序輪流切換　　<tt>Ctrl+Alt+B</tt>  這台改用 Wi-Fi／藍牙\n"
                 "<small>切過去後，這台的鍵盤滑鼠會「只」控制對方；斷線會自動切回本機。</small>")
             box.pack_start(tips, False, False, 0)
@@ -1261,9 +1267,11 @@ def run_gui():
                 self.status_label.set_markup("目前操控：<b>🏠 本機</b>")
             else:
                 name = GLib.markup_escape_text(active.name)
+                n = c.targets.index(active) + 1 if active in c.targets else 0
+                hotkey = f"Ctrl+Alt+{n}" if 1 <= n <= 9 else "Ctrl+Alt+0"
                 self.status_label.set_markup(
                     f"目前操控：<span foreground='#d9480f'><b>🎮 {name}</b></span>"
-                    "　（按 <tt>Ctrl+Alt+0</tt> 回本機）")
+                    f"　（按 <tt>{hotkey}</tt> 回本機）")
             if self.server and self.server.running:
                 peers = list(self.server.clients.values())
                 self.server_status.set_markup(
@@ -1436,7 +1444,7 @@ def run_headless_client(hosts, password):
         sys.exit(1)
     for i, h in enumerate(hosts, 1):
         log_line(f"Ctrl+Alt+{i} → {h}")
-    log_line("Ctrl+Alt+0 → 本機，Scroll Lock → 輪流，Ctrl+Alt+B → 切換 Wi-Fi／藍牙")
+    log_line("同一組再按一次或 Ctrl+Alt+0 → 本機，Scroll Lock → 輪流，Ctrl+Alt+B → 切換 Wi-Fi／藍牙")
 
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):

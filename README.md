@@ -27,8 +27,8 @@ python3 lan_kvm.py
 
 | 快捷鍵 | 功能 |
 | --- | --- |
-| `Ctrl+Alt+1`…`9` | 切到第 N 台 |
-| `Ctrl+Alt+0` | 回到本機 |
+| `Ctrl+Alt+1`…`9` | 切到第 N 台；已經在第 N 台時，再按一次切回本機 |
+| `Ctrl+Alt+0` | 直接回到本機 |
 | `Scroll Lock` | 依序輪流切換 |
 | `Ctrl+Alt+B` | 目前（或上次）操控的那台，在 Wi-Fi 與藍牙之間切換 |
 
