@@ -46,6 +46,26 @@ python3 lan_kvm.py --connect 192.168.1.23 AA:BB:CC:DD:EE:FF
 
 `--connect` 可填 IP 或藍牙位址，斷線會自動重連。重連時沿用目前選的連線方式，不會自動換成另一種。
 
+### 登入後自動啟動
+
+`install_service.sh` 會把上面的背景模式裝成 systemd 使用者服務（不需要 sudo），並詢問配對密碼、存成只有自己能讀的檔案：
+
+```bash
+bash install_service.sh server
+```
+
+```bash
+bash install_service.sh client 192.168.1.23
+```
+
+`status` 看狀態與紀錄，`remove` 取消自動啟動。服務會直接執行這個資料夾裡的程式，所以 `git pull` 之後要重新啟動才會用到新版：
+
+```bash
+systemctl --user restart lan-kvm.service
+```
+
+同一台電腦不要同時開背景服務和視窗版，兩個會搶鍵盤滑鼠或網路埠。
+
 ## 安全性
 
 - 走 Wi-Fi 時，密碼不會明文傳送，但**按鍵內容沒有加密**，請只在信任的網路使用。

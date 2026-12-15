@@ -20,6 +20,7 @@ LAN KVM —— 透過區網（Wi-Fi）或藍牙，用快捷鍵切換去操控其
 """
 
 import argparse
+import errno
 import hashlib
 import hmac
 import json
@@ -805,12 +806,28 @@ class Controller:
             pass
 
     def _set_grab(self, on):
+        """獨佔／放開本機鍵盤滑鼠，回傳是否成功。
+
+        鍵鼠已被別的程式佔住（例如同時開了兩個 LAN KVM）時不能照樣切換，
+        否則本機和遠端會同時收到輸入；這時全部放開並回傳 False。
+        """
+        if on and self.grabbed:
+            return True               # 同一個程式重複獨佔也會得到 EBUSY，遠端之間切換時不能再做一次
+        busy = []
         for st in self.devices.values():
             try:
                 st.dev.grab() if on else st.dev.ungrab()
-            except OSError:
-                pass
+            except OSError as ex:
+                # 其他錯誤多半是裝置剛被拔掉，_input_loop 會移除它，不必擋住切換
+                if on and ex.errno == errno.EBUSY:
+                    busy.append(st.dev.name)
+        if busy:
+            self._set_grab(False)
+            self.log("⚠️ 無法獨佔鍵盤滑鼠（" + "、".join(busy) + "），這次不切換。"
+                     "可能同時開了兩個 LAN KVM，請只留一個")
+            return False
         self.grabbed = on
+        return True
 
     # ── 主迴圈 ──
     def _input_loop(self):
@@ -826,8 +843,8 @@ class Controller:
                             for st in new.values():
                                 try:
                                     st.dev.grab()
-                                except OSError:
-                                    pass
+                                except OSError as ex:
+                                    self.log(f"⚠️ 無法獨佔新裝置 {st.dev.name}（{ex}），它的輸入也會留在本機")
                     self.log("⌨️ 新裝置：" + "、".join(s.dev.name for s in new.values()))
             fds = {st.dev.fd: st for st in list(self.devices.values())}
             try:
@@ -935,7 +952,8 @@ class Controller:
         with self.lock:
             if target is self.active:
                 return
-            self._set_grab(target is not None)
+            if not self._set_grab(target is not None):
+                return                # 只有從本機切出去時會失敗，所以仍然停在本機
             self.active = target
             if target:
                 self.last_key = target.key
