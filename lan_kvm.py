@@ -44,6 +44,11 @@ except ImportError:
 
 # ─────────────────────────── 共用設定 ───────────────────────────
 
+# 連線協定（Wi-Fi 與藍牙相同；改協定時要顧到新舊版互連）：
+#   1. 被控端 → hello（含一次性 nonce）；控制端 → auth（用密碼對 nonce 算 HMAC）；被控端 → result
+#      前三則都是一行 JSON。result 的 links 帶對方的 Wi-Fi IP 與藍牙位址，舊版沒有這個欄位。
+#   2. 之後控制端連續送 EVT（8 bytes）事件。HEARTBEAT_TYPE 是心跳，被控端會原樣回傳；
+#      舊版不會回傳，所以只有藍牙（兩邊必為新版）用「沒有回應」判斷斷線。
 APP_ID = "lankvm"
 PROTOCOL_VERSION = 1
 TCP_PORT = 24800
@@ -243,6 +248,7 @@ class KvmServer:
             raise RuntimeError(f"無法開啟網路埠 {TCP_PORT}/{UDP_PORT}：{ex}\n是不是已經有另一個 LAN KVM 在跑？") from ex
         try:
             self.bt = bt_listen()
+            self.log(f"🔵 藍牙已開放連線（頻道 {BT_CHANNEL}，需先配對）")
         except (OSError, AttributeError) as ex:
             self.log(f"ℹ️ 藍牙無法使用，只開放 Wi-Fi 連線（{ex}）")
         self.running = True
@@ -602,7 +608,12 @@ def classify(dev):
 
 
 class Controller:
-    """讀本機的鍵盤滑鼠；切到遠端時獨佔（grab）它們，並把事件送過去。"""
+    """讀本機的鍵盤滑鼠；切到遠端時獨佔（grab）它們，並把事件送過去。
+
+    執行緒：_input_loop 讀裝置並送事件、_heartbeat_loop 送心跳、每台電腦一條 _watch_target
+    偵測斷線；連線與切換方式在呼叫者的背景執行緒。targets／active／devices 的修改都要拿 self.lock，
+    而且拿著 lock 時不能做連線這類會等待的事，否則本機鍵鼠會卡住。
+    """
 
     TOUCHPAD_PX_PER_MM = 12.0
     SCROLL_MM_PER_STEP = 2.5
@@ -681,6 +692,7 @@ class Controller:
                     new = Target(host, target.password, target.key, target.links)
                     break
                 except (OSError, ValueError) as ex:
+                    self.log(f"⚠️ {target.name}：{other} {host} 連不上（{ex}）")
                     error = ex
             if new is None:
                 hint = "\n請確認兩台已經配對，而且藍牙都開著。" if not target.bt else ""
@@ -845,7 +857,10 @@ class Controller:
         except OSError:
             self._remove_device(st)
             return
-        for c in sorted(st.pressed - held):
+        stuck = st.pressed - held
+        if stuck:
+            self.log(f"🩹 {st.dev.name}：漏掉 {len(stuck)} 個放開按鍵的事件，已補上")
+        for c in sorted(stuck):
             self._handle(st, E.EV_KEY, c, 0)
         for c in sorted((held & KEY_SET) - st.pressed):
             self._handle(st, E.EV_KEY, c, 1)
