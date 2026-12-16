@@ -49,6 +49,7 @@ except ImportError:
 #      前三則都是一行 JSON。有藍牙功能的舊版會在 result 多帶 links，現在不用，收到就忽略。
 #   2. 之後控制端連續送 EVT（8 bytes）事件。HEARTBEAT_TYPE 是心跳，被控端會原樣回傳；
 #      很舊的版本不會回傳，所以控制端不能用「沒有回應」判斷斷線，而是靠 TCP_USER_TIMEOUT。
+#   lan_kvm_win.py（Windows 控制端）另外實作了同一套協定，改這裡時要一起改。
 APP_ID = "lankvm"
 PROTOCOL_VERSION = 1
 TCP_PORT = 24800

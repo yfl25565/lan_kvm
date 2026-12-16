@@ -1,6 +1,6 @@
 # LAN KVM
 
-用一組鍵盤滑鼠，按快捷鍵輪流操控多台 Linux 電腦。透過區網（Wi-Fi 或有線網路）連線。
+用一組鍵盤滑鼠，按快捷鍵輪流操控多台 Linux 電腦。控制端也可以是 Windows（見下方「用 Windows 當控制端」）。透過區網（Wi-Fi 或有線網路）連線。
 
 支援 X11 與 Wayland（直接讀寫 `/dev/input` 與 `/dev/uinput`）。
 
@@ -72,6 +72,37 @@ systemctl --user restart lan-kvm.service
 ```
 
 同一台電腦不要同時開背景服務和視窗版，兩個會搶鍵盤滑鼠或網路埠。
+
+## 用 Windows 當控制端
+
+Windows 可以當**控制端**，用它的鍵盤滑鼠操控跑被控端的 Linux 電腦（Windows 不能當被控端）。程式是 `lan_kvm_win.py`，只用 Python 標準函式庫，不需要裝其他套件，也不需要系統管理員權限。
+
+1. 安裝 Python 3.8 以上：從 python.org 下載，或在 PowerShell 執行 `winget install Python.Python.3.12`。
+2. 取得程式：`git clone https://github.com/yfl25565/lan_kvm.git`，或在 GitHub 上下載 ZIP 解壓縮。
+3. 被控的 Linux 電腦照上面的方式開好被控端（`python3 lan_kvm.py --server`，或視窗按「開始」）。
+4. 在 Windows 的 PowerShell 或命令提示字元：
+
+```bat
+cd lan_kvm
+py lan_kvm_win.py
+```
+
+不加參數時會搜尋區網，列出找到的被控端讓你選，再問配對密碼。也可以直接指定 IP（快捷鍵順序照 IP 順序）：
+
+```bat
+py lan_kvm_win.py --connect 192.168.1.23 192.168.1.24
+```
+
+快捷鍵和 Linux 版相同：`Ctrl+Alt+1`…`9`、`Ctrl+Alt+0`、`Scroll Lock`。主控台視窗的標題會顯示目前在操控哪一台。在本機時按 `Ctrl+C` 或關掉視窗結束。
+
+密碼可以寫在 `%APPDATA%\lan_kvm\password`，就不用每次輸入。`--scan` 只列出找到的被控端。
+
+注意：
+
+- 操控遠端時，本機游標會停在螢幕中央，並暫時關掉 Windows 的「增強指標的準確性」、把指標速度設成中間值，讓送出去的是滑鼠原始位移（不然兩邊各加速一次會很難控制）。切回本機或結束程式時會還原；就算程式當掉沒還原，登出再登入也會恢復，因為沒有寫進設定檔。
+- `Ctrl+Alt+Del` 和 `Win+L` 是 Windows 保留的組合鍵，攔不下來，按了會在 Windows 本機生效。
+- 前景是用系統管理員身分執行的視窗（例如工作管理員）時，Windows 不讓一般程式攔截鍵盤滑鼠。需要的話，改用「以系統管理員身分執行」開 PowerShell 再執行。
+- 搜尋不到時，多半是 Windows 防火牆或網路設定成「公用」擋住了廣播回應，直接用 `--connect IP` 即可。
 
 ## 安全性
 

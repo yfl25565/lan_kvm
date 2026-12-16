@@ -2,6 +2,21 @@
 
 最新的放最上面。每次改動寫：改了什麼、為什麼、測到哪裡、還有什麼沒做。
 
+## 2026-12-16（雲端的 Claude session，使用者在 Windows 電腦上提出）
+
+### 新增 Windows 控制端 `lan_kvm_win.py`
+- 使用者要求：讓 Windows 也能當控制端，操控現有的 Linux 被控端。
+- 另寫一個檔案，不併進 `lan_kvm.py`：`lan_kvm.py` 一開頭就需要 evdev 和 `/dev/input`，Windows 上載入不了；硬改成跨平台會動到已實測穩定的 Linux 程式碼。
+- 只用 Python 標準函式庫（ctypes 呼叫 Win32），免裝套件、免系統管理員。用低階鍵鼠掛勾（`WH_KEYBOARD_LL`／`WH_MOUSE_LL`）攔輸入；在遠端時擋下事件不給 Windows。
+- 按鍵用**掃描碼**換成 Linux 按鍵編號（不受 Windows 輸入法與鍵盤配置影響），延伸鍵、多媒體鍵、Pause／Num Lock／Print Screen 另外查表；Windows 補出來的假 Ctrl（AltGr）與假 Shift 不轉送。
+- 滑鼠：遠端時游標固定在螢幕中央，用掛勾收到的位置減中央算位移；並暫時關掉 Windows 滑鼠加速、速度設 1:1（不寫入登錄檔），避免兩邊各加速一次。滾輪送精細值與整格兩種，和實體滑鼠一樣。
+- 掛勾回呼超過約 1 秒沒回來會被 Windows 默默移除，所以回呼裡不做網路傳送，也不直接 print（主控台被選取文字時 print 會卡住），都丟給別的執行緒。
+- 按 Win+L 或 Ctrl+Alt+Del 時收不到放開事件，會讓「等按鍵都放開才切換」永遠等不到；本機模式下會用 `GetAsyncKeyState` 確認並清掉這些鍵（有紀錄）。
+- 快捷鍵、再按一次切回、Scroll Lock 輪流、密集心跳、斷線自動切回本機與每 5 秒重連，都和 Linux 背景控制端相同。斷線偵測用 Windows 的 `TCP_MAXRT` 取代 `TCP_USER_TIMEOUT`。
+- 協定沒變，被控端不需要更新。`lan_kvm.py` 只在協定說明加一行，提醒改協定時要一起改 Windows 版。
+- 測試（在 Linux 容器）：用 `lan_kvm.py` 真正的 `KvmServer`（假的 uinput）配上假的 Win32 層，跑過密碼錯誤、Ctrl+Alt+1 切過去與再按切回、Scroll Lock、一般鍵／方向鍵／自動重複、滑鼠位移／左鍵／側鍵／滾輪、AltGr 假 Ctrl 與模擬按鍵不轉送、收不到 Win 鍵放開仍能切換、被控端停掉後切回本機並還原滑鼠設定；也測過 UDP 搜尋。
+- 還沒做：**沒有在真的 Windows 上跑過**（掛勾、游標、滑鼠設定、DPI 這些 Win32 呼叫都還沒實測）；沒有視窗介面與開機自動啟動。
+
 ## 2026-12-15（筆電的 Claude session，第五次）
 
 ### 移除藍牙連線
