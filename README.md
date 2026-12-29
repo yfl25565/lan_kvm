@@ -118,15 +118,26 @@ powershell -ExecutionPolicy Bypass -File install_win_server.ps1 -PythonW "C:\Pyt
 - 紀錄在 `%LOCALAPPDATA%\lan_kvm\server.log`。
 - Windows 不讓它操控登入／鎖定畫面、UAC 確認視窗，以及用系統管理員身分執行的視窗。
 
-## 即時畫面（開發中）
+## 即時畫面
 
-在 Windows 控制端按 ``Ctrl+Alt+` ``（數字 1 左邊的鍵）開關被控端的畫面。目前只設計給 Windows 被控端。
+在 Windows 控制端看 Windows 被控端的畫面。在控制端按 ``Ctrl+Alt+` ``（數字 1 左邊的鍵）開關視窗；看的是正在操控的那台，在本機時看最近操控過的那台。
 
-- 兩台都要有 Python 3.13 以上和 FFmpeg：`winget install Gyan.FFmpeg.Essentials`
-- 控制端建議再裝 PyAV：`py -m pip install av`。裝了會用低延遲視窗，沒裝就用 ffplay。
-- 被控端預設不開放畫面，執行 `lan_kvm_win_server.py` 時要加 `--allow-screen`。
-- 畫面內容會加密。會自動選用顯示卡編碼，減少 CPU 負擔。
-- 在被控端執行 `py lan_screen.py --check`，可以看哪種擷取方式能用，以及大約占多少 CPU。
+- 兩台都要有 Python 3.13 以上。
+- **被控端**：裝 FFmpeg（`winget install Gyan.FFmpeg.Essentials`），並用 `--allow-screen` 執行 `lan_kvm_win_server.py`（安裝腳本加 `-AllowScreen`）。預設不開放畫面。
+- **控制端**：裝 PyAV（`py -m pip install av`）就會用低延遲視窗。沒裝時用 ffplay，延遲較高，這時控制端也要裝 FFmpeg。
+- 畫面內容會加密，同時只能有一個人看。只擷取第一個螢幕，沒有聲音。
+- 會自動選用顯示卡編碼，並在網路變慢時降低流量。鎖定畫面、UAC 視窗或改解析度時畫面會停住，之後自動接回。
+
+除錯用的環境變數（設在控制端，重新啟動後生效）：
+
+| 變數 | 作用 |
+| --- | --- |
+| `LANKVM_VIEWER=ffplay` | 不用低延遲視窗，改用 ffplay |
+| `LANKVM_CURSOR=video` | 游標畫在影片裡，不分開送 |
+
+在被控端執行 `py lan_screen.py --check`，可以看 ffmpeg 的哪種擷取方式能用，以及大約占多少 CPU。
+
+實測延遲（i3-6100、60 Hz 的被控端，144 Hz 的控制端，有線網路）：游標中位數 15 ms，畫面內容中位數 55 ms。
 
 ## 安全性
 
