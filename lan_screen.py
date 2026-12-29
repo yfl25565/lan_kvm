@@ -144,6 +144,7 @@ def _keep_errors(proc):
 # 依序試用：顯示卡編碼快又不吃 CPU；都不能用時退回 CPU 編碼。
 # (名稱, 共用參數, 固定流量的參數, 固定品質的參數)
 DIRECT = "顯示卡直通"
+OWN = "自己擷取"                      # lan_screen_capture.py：只有內容變了才送，動滑鼠不用重新編碼
 ENCODERS = [
     ("h264_nvenc", ["-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0"],
      ["-rc", "cbr"], ["-rc", "constqp", "-qp", "24"]),
@@ -173,6 +174,9 @@ def capture_sources(encoder, fps, height, monitor, event=False):
     scale = f"scale=-2:'min({height},ih)',format=nv12"
     slow = min(fps, 30)
     sources = []
+    if event:
+        # 輸入參數是 None：要先開擷取程式才知道畫面大小，由 ScreenServer._launch 補上
+        sources.append((OWN, 60, None, scale))
     # 擷取、縮放、編碼全在顯示卡上做，畫面不經過 CPU，舊電腦才能輕鬆跑 60 張
     if encoder == "h264_qsv":
         sources.append((DIRECT, fps, dda(fps),
@@ -189,6 +193,11 @@ def capture_sources(encoder, fps, height, monitor, event=False):
     sources.append(("gdigrab", slow, ["-f", "gdigrab", "-framerate", str(slow), "-draw_mouse", "1", "-i", "desktop"],
                     scale))
     return sources
+
+
+def _capture_command(monitor):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lan_screen_capture.py")
+    return [sys.executable, path, str(monitor)]
 
 
 def cursor_reader():
@@ -233,6 +242,8 @@ def cursor_tag(state):
 
 def without_cursor(args):
     """把擷取參數改成不畫游標。"""
+    if args is None:                      # 自己擷取：本來就不含游標
+        return None
     args = [a.replace("draw_mouse=1", "draw_mouse=0") for a in args]
     if "-draw_mouse" in args:
         args[args.index("-draw_mouse") + 1] = "0"
@@ -308,6 +319,17 @@ class RateControl:
         return False
 
 
+class _Joined:
+    """把兩個程式的錯誤訊息接在一起；用到時才讀，因為訊息是陸續進來的。"""
+
+    def __init__(self, *parts):
+        self.parts = parts
+
+    def __iter__(self):
+        for part in self.parts:
+            yield from list(part)
+
+
 class ScreenServer:
     """被控端的畫面來源。被控端程式要做三件事：
 
@@ -323,7 +345,9 @@ class ScreenServer:
         self.log = log
         self.fps, self.height, self.mbps, self.monitor = fps, height, mbps, monitor
         self.busy = threading.Lock()
+        self.preparing = False
         self.encoder = None
+        self.no_own = False           # 自己的擷取程式在這台不能用（例如 HDR 螢幕），之後跳過
         self.no_direct = False        # 這台不能用「顯示卡直通」（例如 HD 530 的 vpp_qsv 會失敗），之後直接跳過
 
     def problem(self):
@@ -338,7 +362,8 @@ class ScreenServer:
 
     def sources(self, encoder, event=False):
         sources = capture_sources(encoder, EVENT_FPS if event else self.fps, self.height, self.monitor, event)
-        return [s for s in sources if s[0] != DIRECT] if self.no_direct else sources
+        skip = {name for name, no in ((DIRECT, self.no_direct), (OWN, self.no_own)) if no}
+        return [s for s in sources if s[0] not in skip]
 
     def hello_fields(self):
         return {} if self.problem() else {"screen": 2}
@@ -347,9 +372,11 @@ class ScreenServer:
         """先選好編碼器、試過「顯示卡直通」，第一次開畫面才不用等。約 2 秒，在另一條執行緒做。"""
         def work():
             if self.problem() or not self.busy.acquire(blocking=False):
+                self.preparing = False
                 return
             try:
-                source = self.sources(self.pick_encoder()[0], event=True)[0]
+                # 用固定張數試（不是 event）：畫面靜止時 event 要等下一次變化才會結束
+                source = self.sources(self.pick_encoder()[0])[0]
                 if source[0] != DIRECT:
                     return
                 cmd = self._command(source, 0, self.mbps, "flv")
@@ -358,7 +385,7 @@ class ScreenServer:
                                      stderr=subprocess.DEVNULL, timeout=10, creationflags=NO_WINDOW)
                 # 鎖定畫面時每種方法都會失敗，不能因此認定直通不能用；換下一種能用才算
                 if not res.stdout:
-                    cmd = self._command(self.sources(self.encoder[0], event=True)[1], 0, self.mbps, "flv")
+                    cmd = self._command(self.sources(self.encoder[0])[1], 0, self.mbps, "flv")
                     cmd[-1:-1] = ["-frames:v", "1"]
                     self.no_direct = bool(subprocess.run(
                         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -368,7 +395,9 @@ class ScreenServer:
             except (OSError, subprocess.SubprocessError) as ex:
                 self.log(f"⚠️ 預先準備畫面時出錯，開畫面時會再試：{ex}")
             finally:
+                self.preparing = False
                 self.busy.release()
+        self.preparing = True
         threading.Thread(target=work, daemon=True).start()
 
     def handle(self, conn, msg, nonce, ip):
@@ -378,7 +407,8 @@ class ScreenServer:
             _send_json(conn, {"type": "result", "ok": False, "error": reason})
             self.log(f"⚠️ {peer} 想看畫面，但這台不能提供：{reason}")
             return
-        if not self.busy.acquire(blocking=False):
+        # 剛啟動還在準備時等一下（觀看端最多等 5 秒），不要誤報有人在看
+        if not (self.busy.acquire(timeout=4) if self.preparing else self.busy.acquire(blocking=False)):
             _send_json(conn, {"type": "result", "ok": False, "error": "已經有人在看這台的畫面"})
             self.log(f"⚠️ {peer} 想看畫面，但已經有人在看")
             return
@@ -446,6 +476,42 @@ class ScreenServer:
             "-output_ts_offset", f"{offset:.3f}", "-flush_packets", "1", *output, "pipe:1",
         ]
 
+    def _launch(self, source, offset, mbps, container, current):
+        """啟動擷取和編碼，回傳 (ffmpeg, 擷取程式或 None, 錯誤訊息)。開好的程式會先放進 current，中途才停得掉。"""
+        name, fps, args, filters = source
+        capture, feed = None, subprocess.DEVNULL
+        notes = []
+        if args is None:
+            capture = subprocess.Popen(_capture_command(self.monitor), stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+                                       creationflags=NO_WINDOW)
+            current.append(capture)
+            line = capture.stderr.readline().decode("utf-8", "replace").strip()
+            notes = _keep_errors(capture)
+            if not line.startswith("SIZE "):
+                capture.wait()
+                return None, capture, [line, *notes]
+            _, width, height = line.split()
+            args = ["-f", "rawvideo", "-pixel_format", "bgr0", "-video_size", f"{width}x{height}",
+                    "-framerate", str(fps), "-use_wallclock_as_timestamps", "1",
+                    "-probesize", "32", "-analyzeduration", "0", "-i", "pipe:0"]
+            feed = capture.stdout
+        proc = subprocess.Popen(self._command((name, fps, args, filters), offset, mbps, container),
+                                stdin=feed, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                bufsize=0, creationflags=NO_WINDOW)
+        current.append(proc)
+        if capture:
+            capture.stdout.close()        # 只留 ffmpeg 那一份，ffmpeg 結束時擷取程式才會知道
+        errors = _keep_errors(proc)
+        return proc, capture, _Joined(errors, notes)
+
+    @staticmethod
+    def _exit_code(proc):
+        try:
+            return proc.wait(0.3)             # ffmpeg 和擷取程式幾乎同時結束，稍等一下才拿得到代碼
+        except subprocess.TimeoutExpired:
+            return None
+
     def _stream(self, tls, container="mpegts", cursor=None):
         sources = self.sources(self.pick_encoder()[0], event=container == "flv")
         rate = RateControl(self.mbps)
@@ -488,20 +554,20 @@ class ScreenServer:
         if cursor:
             sources = [(name, fps, without_cursor(args), filters) for name, fps, args, filters in sources]
             threading.Thread(target=follow_cursor, daemon=True).start()
+        else:
+            sources = [source for source in sources if source[0] != OWN]   # 它抓不到游標，沒分開送就看不到
         try:
             while not gone.is_set():
                 source = sources[index]
-                proc = subprocess.Popen(self._command(source, time.monotonic() - started, rate.mbps, container),
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        bufsize=0, creationflags=NO_WINDOW)
-                current[:] = [proc]
-                errors = _keep_errors(proc)
+                current.clear()
+                proc, capture, errors = self._launch(source, time.monotonic() - started, rate.mbps, container,
+                                                     current)
                 sent = 0
                 adjust = False
                 splitter = FlvSplitter() if cursor else None
                 rate.restart()
                 try:
-                    while not gone.is_set():
+                    while proc and not gone.is_set():
                         data = proc.stdout.read(64 * 1024)
                         if not data:
                             break
@@ -517,14 +583,17 @@ class ScreenServer:
                             self.log(f"🎥 開始擷取畫面（{source[0]}，每秒 {source[1]} 張）")
                             failures = 0
                             worked = True
-                            if index and sources[0][0] == DIRECT:
+                            if DIRECT in [s[0] for s in sources[:index]]:
                                 self.no_direct = True
                         sent += len(data)
                         if adjust:
                             self.log(f"📶 依網路速度把畫面流量改成 {rate.mbps:.1f} Mbps")
                             break
                 finally:
-                    _stop_process(proc)
+                    # 代碼 3 是暫時中斷（鎖定畫面之類），其他代碼代表這台不能用。要在 kill 之前看
+                    lost = capture is not None and self._exit_code(capture) == 3
+                    for p in reversed(current):
+                        _stop_process(p)
                 if gone.is_set():
                     break
                 if adjust:
@@ -535,7 +604,11 @@ class ScreenServer:
                     self.log(f"↻ 畫面擷取中斷（{source[0]}），重新開始：{' / '.join(errors) or '沒有錯誤訊息'}")
                 # 完全沒畫面才換方法。用過沒問題的先不換：鎖定畫面時每種方法都會失敗，
                 # 換了的話解鎖後可能停在最吃 CPU 的那種
-                if not sent and (not worked or failures > 20):
+                if source[0] == OWN and not sent and not lost:
+                    self.no_own = True
+                    self.log("🎞️ 自己擷取在這台不能用，改用 ffmpeg 擷取")
+                # 暫時中斷時留在原本的方法等它恢復，換別的也一樣會被 Windows 拒絕
+                if not sent and (not (worked or lost) or failures > 20):
                     index = (index + 1) % len(sources)
                     worked = False
                 gone.wait(min(0.3 * failures, 3))
