@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+LAN KVM 即時畫面的低延遲視窗（Windows）。由 lan_screen.py 開啟，從標準輸入讀 FLV（H.264），不單獨執行。
+
+為什麼不用 ffplay：ffplay 是播放器，會照時間軸排隊播放。這裡只要「收到就解碼、解完就畫」，
+畫得比收得慢時直接跳到最新一張。需要 PyAV（pip install av），它內含 FFmpeg 的解碼器。
+
+設環境變數 LANKVM_TRACE=檔案 時，會記下每一張的時間（time.perf_counter，單位秒）給延遲測試用：
+收到、解碼完成、開始畫、畫完、位元組數。
+"""
+
+import ctypes
+import os
+import sys
+import threading
+import time
+
+import av
+from av.codec.context import Flags
+from av.video.reformatter import VideoReformatter
+
+
+class FlvReader:
+    """把一段一段的位元組切成 FLV 影片封包。feed() 回傳 [("config", avcC), ("frame", 是否關鍵影格, 資料), ...]。"""
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data):
+        self.buf += data
+        out = []
+        buf = self.buf
+        pos = 0
+        while True:
+            if len(buf) - pos < 11:
+                break
+            if buf[pos:pos + 3] == b"FLV":      # 檔頭 9 位元組加 4 位元組的 0。重新擷取時會在中間再出現
+                if len(buf) - pos < 13:
+                    break
+                pos += 13
+                continue
+            kind = buf[pos] & 0x1F
+            if kind not in (8, 9, 18):
+                raise ValueError("影片資料格式不正確")
+            size = int.from_bytes(buf[pos + 1:pos + 4], "big")
+            end = pos + 11 + size + 4           # 標頭 11、內容、最後 4 位元組是前一個標籤的長度
+            if len(buf) < end:
+                break
+            if kind == 9 and size >= 5:
+                body = bytes(buf[pos + 11:pos + 11 + size])
+                if body[0] & 0x0F != 7:
+                    raise ValueError("不是 H.264")
+                if body[1] == 0:
+                    out.append(("config", body[5:]))
+                elif body[1] == 1 and size > 5:
+                    out.append(("frame", body[0] >> 4 == 1, body[5:]))
+            pos = end
+        del buf[:pos]
+        return out
+
+
+class Decoder:
+    def __init__(self):
+        self.ctx = None
+
+    def config(self, extradata):
+        ctx = av.CodecContext.create("h264", "r")
+        ctx.extradata = extradata
+        # 多執行緒只能用 SLICE（同一張切開解）；FRAME 會多壓好幾張才吐出第一張
+        ctx.thread_type = "SLICE"
+        ctx.thread_count = 4
+        ctx.flags |= Flags.low_delay
+        self.ctx = ctx
+
+    def decode(self, data):
+        if self.ctx is None:
+            return None
+        frames = self.ctx.decode(av.Packet(data))
+        return frames[-1] if frames else None
+
+
+class Trace:
+    def __init__(self, path):
+        self.file = open(path, "w", encoding="ascii", buffering=1) if path else None
+
+    def add(self, *values):
+        if self.file:
+            self.file.write(",".join(f"{v:.6f}" if isinstance(v, float) else str(v) for v in values) + "\n")
+
+
+def fit(width, height, box_w, box_h):
+    """等比例縮放置中，回傳 (x, y, 寬, 高)。"""
+    if (box_w, box_h) == (width, height):
+        return 0, 0, width, height
+    scale = min(box_w / width, box_h / height)
+    w, h = max(2, int(width * scale)) & ~1, max(2, int(height * scale)) & ~1
+    return (box_w - w) // 2, (box_h - h) // 2, w, h
+
+
+class Player:
+    """讀取執行緒收資料並解碼，畫面執行緒只畫最新的一張。"""
+
+    def __init__(self, read, window, trace):
+        self.read, self.window, self.trace = read, window, trace
+        self.cond = threading.Condition()
+        self.latest = None            # (影格, 收到時間, 解碼完成時間, 位元組數)
+        self.dirty = False
+        self.ended = False
+        self.error = None
+
+    def receive(self):
+        reader, decoder = FlvReader(), Decoder()
+        try:
+            while True:
+                data = self.read()
+                if not data:
+                    break
+                arrived = time.perf_counter()
+                for item in reader.feed(data):
+                    if item[0] == "config":
+                        decoder.config(item[1])
+                        continue
+                    frame = decoder.decode(item[2])
+                    if frame is None:
+                        continue
+                    with self.cond:
+                        self.latest = (frame, arrived, time.perf_counter(), len(item[2]))
+                        self.dirty = True
+                        self.cond.notify()
+        except Exception as ex:   # noqa: BLE001 —— 任何解碼錯誤都要結束並回報，不能留一個不動的視窗
+            self.error = ex
+        with self.cond:
+            self.ended = True
+            self.cond.notify()
+
+    def repaint(self):
+        """視窗大小改變或被蓋住後露出來時呼叫。"""
+        with self.cond:
+            self.dirty = True
+            self.cond.notify()
+
+    def paint_loop(self):
+        reformatter = VideoReformatter()
+        while True:
+            with self.cond:
+                while not self.dirty and not self.ended:
+                    self.cond.wait()
+                if self.ended:
+                    break
+                self.dirty = False
+                latest = self.latest
+            if latest is None:
+                self.window.paint(None, 0, 0)
+                continue
+            frame, arrived, decoded, size = latest
+            begin = time.perf_counter()
+            self.window.first_frame(frame.width, frame.height)
+            box_w, box_h = self.window.size()
+            if box_w < 2 or box_h < 2:
+                continue                  # 視窗縮到最小
+            x, y, w, h = fit(frame.width, frame.height, box_w, box_h)
+            same = (w, h) == (frame.width, frame.height)
+            picture = reformatter.reformat(frame, w, h, "bgra", interpolation="POINT" if same else "BILINEAR")
+            self.window.paint(picture, x, y)
+            self.trace.add(arrived, decoded, begin, time.perf_counter(), size)
+        self.window.close()
+
+    def start(self):
+        threading.Thread(target=self.receive, daemon=True).start()
+        threading.Thread(target=self._paint_guard, daemon=True).start()
+
+    def _paint_guard(self):
+        try:
+            self.paint_loop()
+        except Exception as ex:   # noqa: BLE001
+            self.error = self.error or ex
+            self.window.close()
+
+
+class Win32Window:
+    """最單純的 GDI 視窗。GDI 的繪圖只在畫面執行緒做，訊息迴圈只負責通知要重畫。"""
+
+    WM_DESTROY, WM_SIZE, WM_PAINT, WM_CLOSE, WM_ERASEBKGND = 0x02, 0x05, 0x0F, 0x10, 0x14
+
+    def __init__(self, title):
+        from ctypes import wintypes as wt
+        self.wt = wt
+        self.on_repaint = lambda: None
+        self.sized = False
+        self.clear = True
+        u = self.u = ctypes.WinDLL("user32", use_last_error=True)
+        g = self.g = ctypes.WinDLL("gdi32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", wt.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", wt.HINSTANCE), ("hIcon", wt.HANDLE),
+                        ("hCursor", wt.HANDLE), ("hbrBackground", wt.HANDLE), ("lpszMenuName", wt.LPCWSTR),
+                        ("lpszClassName", wt.LPCWSTR)]
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
+                        ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD),
+                        ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                        ("biClrImportant", wt.DWORD)]
+
+        self.BITMAPINFOHEADER = BITMAPINFOHEADER
+        # 64 位元 Windows 上一定要宣告參數型別，否則控制代碼和指標會被截斷
+        u.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.DefWindowProcW.restype = LRESULT
+        u.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        u.RegisterClassW.restype = wt.ATOM
+        u.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, wt.HWND, wt.HANDLE, wt.HINSTANCE, ctypes.c_void_p]
+        u.CreateWindowExW.restype = wt.HWND
+        u.LoadCursorW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+        u.LoadCursorW.restype = wt.HANDLE
+        u.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+        u.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        u.AdjustWindowRect.argtypes = [ctypes.POINTER(wt.RECT), wt.DWORD, wt.BOOL]
+        u.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+        u.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
+        u.ValidateRect.argtypes = [wt.HWND, ctypes.c_void_p]
+        u.GetDC.argtypes = [wt.HWND]
+        u.GetDC.restype = wt.HDC
+        u.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+        u.DestroyWindow.argtypes = [wt.HWND]
+        u.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+        u.DispatchMessageW.restype = LRESULT
+        u.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+        k.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+        k.GetModuleHandleW.restype = wt.HMODULE
+        g.PatBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.DWORD]
+        g.SetDIBitsToDevice.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD, wt.DWORD, ctypes.c_int,
+                                        ctypes.c_int, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
+        g.SetDIBitsToDevice.restype = ctypes.c_int
+
+        self._proc = WNDPROC(self._wndproc)   # 要留著參照，不然會被回收而當掉
+        cls = WNDCLASSW()
+        cls.lpfnWndProc = self._proc
+        cls.hInstance = k.GetModuleHandleW(None)
+        cls.hCursor = u.LoadCursorW(None, ctypes.c_void_p(32512))   # IDC_ARROW
+        cls.lpszClassName = "LanKvmScreen"
+        if not u.RegisterClassW(ctypes.byref(cls)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.style = 0x00CF0000               # WS_OVERLAPPEDWINDOW
+        use_default = -0x80000000             # CW_USEDEFAULT
+        self.hwnd = u.CreateWindowExW(0, cls.lpszClassName, title, self.style, use_default, use_default,
+                                      1280, 760, None, None, cls.hInstance, None)
+        if not self.hwnd:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == self.WM_DESTROY:
+            self.u.PostQuitMessage(0)
+            return 0
+        if msg == self.WM_ERASEBKGND:
+            return 1                          # 不要先塗底色，會閃
+        if msg == self.WM_PAINT:
+            self.u.ValidateRect(hwnd, None)
+            self.clear = True
+            self.on_repaint()
+            return 0
+        if msg == self.WM_SIZE:
+            self.clear = True
+            self.on_repaint()
+            return 0
+        return self.u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def show(self):
+        self.u.ShowWindow(self.hwnd, 1)
+
+    def first_frame(self, width, height):
+        """第一張到的時候把視窗調成和畫面一樣大：不用縮放，比較快也比較清楚。螢幕放不下就維持原本大小。"""
+        if self.sized:
+            return
+        self.sized = True
+        area, rect = self.wt.RECT(), self.wt.RECT(0, 0, width, height)
+        self.u.SystemParametersInfoW(0x0030, 0, ctypes.byref(area), 0)   # SPI_GETWORKAREA
+        self.u.AdjustWindowRect(ctypes.byref(rect), self.style, False)
+        w, h = rect.right - rect.left, rect.bottom - rect.top
+        area_w, area_h = area.right - area.left, area.bottom - area.top
+        if w <= area_w and h <= area_h:
+            self.u.SetWindowPos(self.hwnd, None, area.left + (area_w - w) // 2, area.top + (area_h - h) // 2,
+                                w, h, 0x0004 | 0x0010)   # 不改前後順序、不搶焦點
+
+    def size(self):
+        rect = self.wt.RECT()
+        self.u.GetClientRect(self.hwnd, ctypes.byref(rect))
+        return rect.right, rect.bottom
+
+    def paint(self, picture, x, y):
+        dc = self.u.GetDC(self.hwnd)
+        if not dc:
+            return
+        try:
+            box_w, box_h = self.size()
+            clear, self.clear = self.clear, False
+            if picture is None:
+                self.g.PatBlt(dc, 0, 0, box_w, box_h, 0x42)   # BLACKNESS
+                return
+            w, h = picture.width, picture.height
+            if clear:                         # 只塗黑畫面以外的邊，畫面本身不會閃
+                for bx, by, bw, bh in ((0, 0, box_w, y), (0, y + h, box_w, box_h - y - h),
+                                       (0, y, x, h), (x + w, y, box_w - x - w, h)):
+                    if bw > 0 and bh > 0:
+                        self.g.PatBlt(dc, bx, by, bw, bh, 0x42)
+            plane = picture.planes[0]
+            # 每列可能有對齊用的空白，所以點陣圖寬度用 line_size 算；高度是負的代表由上往下
+            head = self.BITMAPINFOHEADER(40, plane.line_size // 4, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+            self.g.SetDIBitsToDevice(dc, x, y, w, h, 0, 0, 0, h, ctypes.c_void_p(plane.buffer_ptr),
+                                     ctypes.byref(head), 0)
+            self.g.GdiFlush()                 # GDI 會把指令攢成一批，這裡要馬上送出
+        finally:
+            self.u.ReleaseDC(self.hwnd, dc)
+
+    def close(self):
+        self.u.PostMessageW(self.hwnd, self.WM_CLOSE, 0, 0)
+
+    def run(self):
+        msg = self.wt.MSG()
+        while self.u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            self.u.TranslateMessage(ctypes.byref(msg))
+            self.u.DispatchMessageW(ctypes.byref(msg))
+
+
+def main():
+    if sys.platform != "win32":
+        print("這個視窗只能在 Windows 使用", file=sys.stderr)
+        sys.exit(2)
+    import msvcrt
+    from lan_kvm_win import enable_dpi_awareness
+    fd = sys.stdin.fileno() if sys.stdin else 0
+    msvcrt.setmode(fd, os.O_BINARY)           # 預設的文字模式會把影片裡的換行位元組改掉
+    sys.setswitchinterval(0.0005)             # 預設 5 ms 才讓出執行權，會直接變成延遲
+    enable_dpi_awareness()
+    window = Win32Window(sys.argv[1] if len(sys.argv) > 1 else "LAN KVM 畫面")
+    player = Player(lambda: os.read(fd, 256 * 1024), window, Trace(os.environ.get("LANKVM_TRACE")))
+    window.on_repaint = player.repaint
+    window.show()
+    player.start()
+    window.run()
+    if player.error:
+        print(f"{type(player.error).__name__}: {player.error}", file=sys.stderr, flush=True)
+        os._exit(1)
+    os._exit(0)                               # 讀取執行緒可能還停在 os.read，不等它
+
+
+if __name__ == "__main__":
+    main()

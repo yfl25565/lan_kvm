@@ -123,6 +123,7 @@ powershell -ExecutionPolicy Bypass -File install_win_server.ps1 -PythonW "C:\Pyt
 在 Windows 控制端按 ``Ctrl+Alt+` ``（數字 1 左邊的鍵）開關被控端的畫面。目前只設計給 Windows 被控端。
 
 - 兩台都要有 Python 3.13 以上和 FFmpeg：`winget install Gyan.FFmpeg.Essentials`
+- 控制端建議再裝 PyAV：`py -m pip install av`。裝了會用低延遲視窗，沒裝就用 ffplay。
 - 被控端預設不開放畫面，執行 `lan_kvm_win_server.py` 時要加 `--allow-screen`。
 - 畫面內容會加密。會自動選用顯示卡編碼，減少 CPU 負擔。
 - 在被控端執行 `py lan_screen.py --check`，可以看哪種擷取方式能用，以及大約占多少 CPU。

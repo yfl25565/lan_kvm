@@ -6,22 +6,26 @@ LAN KVM 的即時畫面 —— 把被控端的螢幕用 H.264 串流到控制端
   python lan_screen.py --view IP      開視窗看那台電腦的畫面（平常由 lan_kvm_win.py 的快捷鍵開啟）
   python lan_screen.py --check        檢查這台電腦能不能擷取與編碼，不會連線
 
-需要 FFmpeg：被控端用 ffmpeg 擷取和編碼，控制端用 ffplay 顯示。其餘只用 Python 標準函式庫。
+被控端需要 FFmpeg（擷取和編碼）。控制端在 Windows 上裝了 PyAV（pip install av）時用自己的低延遲視窗
+（lan_screen_player.py）；沒有 PyAV、對方是舊版，或設了環境變數 LANKVM_VIEWER=ffplay 時改用 ffplay。
 加密用 TLS 預先共用金鑰（TLS-PSK），兩端都要 Python 3.13 以上。目前只能擷取 Windows 的畫面。
 
 協定：沿用 TCP 24800，不需要新的連接埠，防火牆不用再改。
-  1. 被控端 → hello。有開放畫面時多帶 "screen": 1；舊版控制端會忽略它。
+  1. 被控端 → hello。有開放畫面時多帶 "screen"（1 = 只有 MPEG-TS，2 = 也能送 FLV）；舊版控制端會忽略它。
      控制端看到沒有這個欄位就停下來，所以遇到舊版被控端不會送出它看不懂的訊息。
-  2. 控制端 → {"type": "screen", "name": …}（取代一般操控用的 auth）；被控端 → result。
+  2. 控制端 → {"type": "screen", "name": …, "format": "flv" 或省略}（取代一般操控用的 auth）；被控端 → result。
   3. 雙方在同一條連線上做 TLS 握手，金鑰由配對密碼和 hello 的 nonce 算出。
      密碼不同就握不成，所以這一步同時驗證兩邊，前面不必另外送密碼的 HMAC。
-  4. 被控端連續送 MPEG-TS（H.264）。控制端不再送資料，關掉連線就是停止。
+  4. 被控端連續送 H.264，外層預設是 MPEG-TS（給 ffplay），要求 flv 時是 FLV。FLV 每張前面都有長度，
+     收到就能馬上解碼；MPEG-TS 要等下一張開始才知道這張結束，所以會慢一到兩張。
+     重新擷取時會在同一條連線上再出現一次 FLV 檔頭。控制端不再送資料，關掉連線就是停止。
 畫面和鍵鼠各用一條連線：影片塞住時不會拖慢鍵盤滑鼠。
 """
 
 import argparse
 import collections
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -130,24 +134,34 @@ def _keep_errors(proc):
 
 # ─────────────────────────── 被控端：擷取與編碼 ───────────────────────────
 
-# 依序試用：顯示卡編碼快又不吃 CPU；都不能用時退回 CPU 編碼
+# 依序試用：顯示卡編碼快又不吃 CPU；都不能用時退回 CPU 編碼。
+# (名稱, 共用參數, 固定流量的參數, 固定品質的參數)
 DIRECT = "顯示卡直通"
 ENCODERS = [
-    ("h264_nvenc", ["-preset", "p1", "-tune", "ull", "-rc", "cbr", "-zerolatency", "1", "-delay", "0"]),
-    ("h264_qsv", ["-preset", "veryfast", "-async_depth", "1", "-look_ahead", "0"]),   # Intel 內建顯示（第 6 代 i3 也有）
-    ("h264_amf", ["-usage", "ultralowlatency", "-rc", "cbr"]),
-    ("libx264", ["-preset", "ultrafast", "-tune", "zerolatency"]),
+    ("h264_nvenc", ["-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0"],
+     ["-rc", "cbr"], ["-rc", "constqp", "-qp", "24"]),
+    ("h264_qsv", ["-preset", "veryfast", "-async_depth", "1", "-look_ahead", "0"],   # Intel 內建顯示（第 6 代 i3 也有）
+     [], ["-q:v", "24"]),
+    ("h264_amf", ["-usage", "ultralowlatency"],
+     ["-rc", "cbr"], ["-rc", "cqp", "-qp_i", "24", "-qp_p", "24"]),
+    ("libx264", ["-preset", "ultrafast", "-tune", "zerolatency"], [], ["-crf", "24"]),
 ]
+EVENT_FPS = 120                      # 低延遲模式每秒最多擷取幾次；畫面沒變時不會送
 
 
-def capture_sources(encoder, fps, height, monitor):
-    """回傳 [(名稱, 每秒張數, 輸入參數, 濾鏡), ...]，依序試用，越前面越不吃 CPU。測試時會換掉這個函式。"""
+def capture_sources(encoder, fps, height, monitor, event=False):
+    """回傳 [(名稱, 每秒張數, 輸入參數, 濾鏡), ...]，依序試用，越前面越不吃 CPU。測試時會換掉這個函式。
+
+    event=True 是低延遲模式：畫面一變就擷取，沒變就不送。固定每秒 60 張時，變化平均要等半張（約 8 ms）
+    才被擷取，而且沒變化也一直編碼。只能配 FLV：MPEG-TS 的最後一張要等下一張才會顯示。"""
     if sys.platform != "win32":
         return []
 
     def dda(rate):
         # Desktop Duplication：快、含游標，擷取到的畫面留在顯示卡上
-        return ["-f", "lavfi", "-i", f"ddagrab=output_idx={monitor}:framerate={rate}:draw_mouse=1"]
+        # dup_frames=0 會停在 AcquireNextFrame 等畫面變化，一變就回來
+        return ["-f", "lavfi", "-i", f"ddagrab=output_idx={monitor}:framerate={rate}:draw_mouse=1"
+                + (":dup_frames=0" if event else "")]
 
     scale = f"scale=-2:'min({height},ih)',format=nv12"
     slow = min(fps, 30)
@@ -162,7 +176,7 @@ def capture_sources(encoder, fps, height, monitor):
         # 這兩種直接吃擷取到的畫面。沒有可靠的顯示卡縮放，所以送原始解析度
         sources.append((DIRECT, fps, dda(fps), "null"))
     # 螢幕接在另一張顯示卡之類的情況，要先把畫面抓回記憶體。CPU 編碼時限制 30 張以免太重
-    rate = slow if encoder == "libx264" else fps
+    rate = slow if encoder == "libx264" and not event else min(fps, 60) if encoder == "libx264" else fps
     sources.append(("ddagrab", rate, dda(rate), f"hwdownload,format=bgra,{scale}"))
     # 最後備援：最慢，而且會擷取所有螢幕，但遠端桌面或特殊顯示卡上也能用
     sources.append(("gdigrab", slow, ["-f", "gdigrab", "-framerate", str(slow), "-draw_mouse", "1", "-i", "desktop"],
@@ -245,12 +259,12 @@ class ScreenServer:
             return "目前只能擷取 Windows 的畫面"
         return None
 
-    def sources(self, encoder):
-        sources = capture_sources(encoder, self.fps, self.height, self.monitor)
+    def sources(self, encoder, event=False):
+        sources = capture_sources(encoder, EVENT_FPS if event else self.fps, self.height, self.monitor, event)
         return [s for s in sources if s[0] != DIRECT] if self.no_direct else sources
 
     def hello_fields(self):
-        return {} if self.problem() else {"screen": 1}
+        return {} if self.problem() else {"screen": 2}
 
     def handle(self, conn, msg, nonce, ip):
         peer = f"{msg.get('name') or '?'}（{ip}）"
@@ -276,7 +290,7 @@ class ScreenServer:
             with tls:
                 self.log(f"📺 {peer} 開始看這台的畫面")
                 try:
-                    self._stream(tls)
+                    self._stream(tls, "flv" if msg.get("format") == "flv" else "mpegts")
                 except OSError as ex:
                     self.log(f"⚠️ 畫面傳送中斷：{ex}")
                 self.log(f"📺 {peer} 停止看畫面")
@@ -287,10 +301,10 @@ class ScreenServer:
         """實際編幾張看看哪個能用。列在 ffmpeg 裡不代表這台的顯示卡支援。"""
         if self.encoder:
             return self.encoder
-        for name, opts in ENCODERS:
+        for name, opts, by_rate, by_quality in ENCODERS:
             cmd = [find_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin",
                    "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-frames:v", "10",
-                   "-vf", "format=nv12", "-c:v", name, *opts, "-b:v", "4M", "-f", "null", "-"]
+                   "-vf", "format=nv12", "-c:v", name, *opts, *by_rate, "-b:v", "4M", "-f", "null", "-"]
             try:
                 ok = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, timeout=15, creationflags=NO_WINDOW).returncode == 0
@@ -298,29 +312,35 @@ class ScreenServer:
                 ok = False
             if ok:
                 self.log(f"🎞️ 畫面使用 {name} 編碼")
-                self.encoder = (name, opts)
+                self.encoder = (name, opts, by_rate, by_quality)
                 return self.encoder
         raise OSError("沒有可用的 H.264 編碼器")
 
-    def _command(self, source, offset, mbps):
+    def _command(self, source, offset, mbps, container="mpegts"):
         _name, fps, input_args, filters = source
-        enc, opts = self.pick_encoder()
-        rate = int(mbps * 1000)
-        return [
-            find_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin", *input_args,
-            "-vf", filters,
-            "-c:v", enc, *opts, "-bf", "0",
+        enc, opts, by_rate, by_quality = self.pick_encoder()
+        kbps = int(mbps * 1000)
+        limits = [*by_rate, "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps // 8}k"]
+        if container == "flv":
+            # 畫面沒變就不會再送，所以最後一張就要清楚：網路夠快時用固定品質，塞住過才改用固定流量
+            if mbps >= self.mbps:
+                limits = by_quality
+            output = ["-fps_mode", "passthrough", "-g", "3600", "-flvflags", "no_duration_filesize", "-f", "flv"]
+        else:
             # TCP 不會掉資料，每次重新擷取也會從關鍵影格開始，所以關鍵影格可以隔很久；
             # 太密的話每次都是一大包，Wi-Fi 上會規律地頓一下
-            "-g", str(fps * 10),
-            "-b:v", f"{rate}k", "-maxrate", f"{rate}k", "-bufsize", f"{rate // 8}k",
+            output = ["-g", str(fps * 10), "-muxdelay", "0", "-muxpreload", "0",
+                      # 標明每張的長度，ffplay 才不用等到下一張開始
+                      "-omit_video_pes_length", "0", "-f", "mpegts"]
+        return [
+            find_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin", *input_args,
+            "-vf", filters, "-c:v", enc, *opts, "-bf", "0", *limits,
             # 重新擷取時讓時間接著走，否則觀看端會以為畫面倒退而停住
-            "-output_ts_offset", f"{offset:.3f}",
-            "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1", "-f", "mpegts", "pipe:1",
+            "-output_ts_offset", f"{offset:.3f}", "-flush_packets", "1", *output, "pipe:1",
         ]
 
-    def _stream(self, tls):
-        sources = self.sources(self.pick_encoder()[0])
+    def _stream(self, tls, container="mpegts"):
+        sources = self.sources(self.pick_encoder()[0], event=container == "flv")
         rate = RateControl(self.mbps)
         started = time.monotonic()
         index = failures = 0
@@ -346,7 +366,7 @@ class ScreenServer:
         try:
             while not gone.is_set():
                 source = sources[index]
-                proc = subprocess.Popen(self._command(source, time.monotonic() - started, rate.mbps),
+                proc = subprocess.Popen(self._command(source, time.monotonic() - started, rate.mbps, container),
                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         bufsize=0, creationflags=NO_WINDOW)
                 current[:] = [proc]
@@ -399,15 +419,32 @@ def _player_command(title):
     return [
         find_tool("ffplay"), "-hide_banner", "-loglevel", "error", "-nostats", "-autoexit", "-an", "-sn",
         "-window_title", title, "-x", "1280", "-y", "720",
-        "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "50000", "-analyzeduration", "0",
-        "-framedrop", "-sync", "ext", "-f", "mpegts", "-i", "pipe:0",
+        # 不要加 -fflags nobuffer：它會丟掉偵測格式時讀到的資料，第一張完整畫面就在裡面，
+        # 結果要等 10 秒後的下一張關鍵影格才有畫面
+        "-flags", "low_delay", "-probesize", "50000", "-analyzeduration", "0",
+        # 時間全部設成 0，每張都算「已經遲到」而立刻顯示；照原本的時間播放會永遠保留開視窗時落後的量
+        "-vf", "setpts=0", "-sync", "ext", "-f", "mpegts", "-i", "pipe:0",
     ]
+
+
+def native_player():
+    """低延遲視窗能不能用。只看有沒有裝，不在這裡載入，免得拖慢鍵鼠所在的程式。"""
+    return (sys.platform == "win32" and os.environ.get("LANKVM_VIEWER") != "ffplay"
+            and not ScreenViewer.native_broken and importlib.util.find_spec("av") is not None)
+
+
+def _native_command(title):
+    # 另開一個程式：解碼出錯或當掉時，不會連攔截鍵鼠的控制端一起倒下
+    return [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lan_screen_player.py"), title]
 
 
 class ScreenViewer:
     """開一個視窗看一台電腦的畫面。open() 會等待連線，不要在鍵鼠掛勾的執行緒呼叫。"""
 
+    native_broken = False            # 低延遲視窗曾經開不起來，之後改用 ffplay
+
     def __init__(self, host, password, log=print, on_close=lambda: None):
+        self.native = False
         self.host, self.password, self.log, self.on_close = host, password, log, on_close
         self.name = host
         self.sock = self.proc = None
@@ -416,8 +453,6 @@ class ScreenViewer:
     def open(self):
         if not available():
             raise RuntimeError("看畫面需要 Python 3.13 以上")
-        if not find_tool("ffplay"):
-            raise RuntimeError("找不到 ffplay，請先安裝 FFmpeg")
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SOCKET_BUFFER)   # 要在連線前設定才有效
@@ -431,7 +466,13 @@ class ScreenViewer:
             self.name = hello.get("name") or self.host
             if not hello.get("screen"):
                 raise RuntimeError(f"{self.name} 沒有開放畫面")
-            _send_json(sock, {"type": "screen", "name": HOSTNAME})
+            self.native = hello["screen"] >= 2 and native_player()
+            if not self.native and not find_tool("ffplay"):
+                raise RuntimeError("找不到 ffplay，請先安裝 FFmpeg")
+            request = {"type": "screen", "name": HOSTNAME}
+            if self.native:
+                request["format"] = "flv"
+            _send_json(sock, request)
             result = _read_json(f)
             if not result.get("ok"):
                 raise RuntimeError(result.get("error") or "對方拒絕")
@@ -442,13 +483,14 @@ class ScreenViewer:
             sock.settimeout(None)     # 對方鎖定畫面時可能很久沒有資料，不能當成斷線
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             self.sock = sock
-            self.proc = subprocess.Popen(_player_command(f"LAN KVM 畫面 － {self.name}"),
+            title = f"LAN KVM 畫面 － {self.name}"
+            self.proc = subprocess.Popen(_native_command(title) if self.native else _player_command(title),
                                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.PIPE, bufsize=0, creationflags=NO_WINDOW)
         except BaseException:
             sock.close()
             raise
-        self.log(f"📺 開啟 {self.name} 的畫面（{sock.version()} 加密）")
+        self.log(f"📺 開啟 {self.name} 的畫面（{sock.version()} 加密，{'低延遲視窗' if self.native else 'ffplay'}）")
         errors = _keep_errors(self.proc)
         threading.Thread(target=self._receive, args=(errors,), daemon=True).start()
         threading.Thread(target=self._watch_window, daemon=True).start()
@@ -483,8 +525,12 @@ class ScreenViewer:
             self.sock.shutdown(socket.SHUT_RDWR)   # 只 close 的話，另一個執行緒的 recv 不會醒來
         except OSError:
             pass
-        if self.proc.poll() is None:
+        code = self.proc.poll()
+        if code is None:
             self.proc.kill()
+        elif code and self.native:
+            ScreenViewer.native_broken = True
+            self.log(f"⚠️ 低延遲視窗發生錯誤（代碼 {code}），下次改用 ffplay")
         self.log(f"📺 {self.name} 的畫面已關閉：{reason}")
         self.on_close()
 
