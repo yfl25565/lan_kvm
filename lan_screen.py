@@ -131,6 +131,7 @@ def _keep_errors(proc):
 # ─────────────────────────── 被控端：擷取與編碼 ───────────────────────────
 
 # 依序試用：顯示卡編碼快又不吃 CPU；都不能用時退回 CPU 編碼
+DIRECT = "顯示卡直通"
 ENCODERS = [
     ("h264_nvenc", ["-preset", "p1", "-tune", "ull", "-rc", "cbr", "-zerolatency", "1", "-delay", "0"]),
     ("h264_qsv", ["-preset", "veryfast", "-async_depth", "1", "-look_ahead", "0"]),   # Intel 內建顯示（第 6 代 i3 也有）
@@ -153,13 +154,13 @@ def capture_sources(encoder, fps, height, monitor):
     sources = []
     # 擷取、縮放、編碼全在顯示卡上做，畫面不經過 CPU，舊電腦才能輕鬆跑 60 張
     if encoder == "h264_qsv":
-        sources.append(("顯示卡直通", fps, dda(fps),
+        sources.append((DIRECT, fps, dda(fps),
                         "hwmap=derive_device=qsv,format=qsv,"
                         f"vpp_qsv=w='trunc(iw*min(1,{height}/ih)/2)*2':h='trunc(min({height},ih)/2)*2'"
                         ":format=nv12:async_depth=1"))
     elif encoder in ("h264_nvenc", "h264_amf"):
         # 這兩種直接吃擷取到的畫面。沒有可靠的顯示卡縮放，所以送原始解析度
-        sources.append(("顯示卡直通", fps, dda(fps), "null"))
+        sources.append((DIRECT, fps, dda(fps), "null"))
     # 螢幕接在另一張顯示卡之類的情況，要先把畫面抓回記憶體。CPU 編碼時限制 30 張以免太重
     rate = slow if encoder == "libx264" else fps
     sources.append(("ddagrab", rate, dda(rate), f"hwdownload,format=bgra,{scale}"))
@@ -232,6 +233,7 @@ class ScreenServer:
         self.fps, self.height, self.mbps, self.monitor = fps, height, mbps, monitor
         self.busy = threading.Lock()
         self.encoder = None
+        self.no_direct = False        # 這台不能用「顯示卡直通」（例如 HD 530 的 vpp_qsv 會失敗），之後直接跳過
 
     def problem(self):
         """不能提供畫面的原因；可以時回傳 None。"""
@@ -244,7 +246,8 @@ class ScreenServer:
         return None
 
     def sources(self, encoder):
-        return capture_sources(encoder, self.fps, self.height, self.monitor)
+        sources = capture_sources(encoder, self.fps, self.height, self.monitor)
+        return [s for s in sources if s[0] != DIRECT] if self.no_direct else sources
 
     def hello_fields(self):
         return {} if self.problem() else {"screen": 1}
@@ -321,6 +324,7 @@ class ScreenServer:
         rate = RateControl(self.mbps)
         started = time.monotonic()
         index = failures = 0
+        worked = False                # 目前這個方法這次觀看中成功過
         current = []
         gone = threading.Event()
 
@@ -361,6 +365,9 @@ class ScreenServer:
                         if not sent:
                             self.log(f"🎥 開始擷取畫面（{source[0]}，每秒 {source[1]} 張）")
                             failures = 0
+                            worked = True
+                            if index and sources[0][0] == DIRECT:
+                                self.no_direct = True
                         sent += len(data)
                         if adjust:
                             self.log(f"📶 依網路速度把畫面流量改成 {rate.mbps:.1f} Mbps")
@@ -375,8 +382,11 @@ class ScreenServer:
                 failures += 1
                 if failures <= 3:
                     self.log(f"↻ 畫面擷取中斷（{source[0]}），重新開始：{' / '.join(errors) or '沒有錯誤訊息'}")
-                if not sent:
-                    index = (index + 1) % len(sources)   # 完全沒畫面才換方法
+                # 完全沒畫面才換方法。用過沒問題的先不換：鎖定畫面時每種方法都會失敗，
+                # 換了的話解鎖後可能停在最吃 CPU 的那種
+                if not sent and (not worked or failures > 20):
+                    index = (index + 1) % len(sources)
+                    worked = False
                 gone.wait(min(0.3 * failures, 3))
         finally:
             gone.set()
