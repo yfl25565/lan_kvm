@@ -10,8 +10,9 @@ LAN KVM 的 Windows 控制端 —— 用 Windows 電腦的鍵盤滑鼠，透過�
   Ctrl+Alt+1..9  切到第 N 台；已經在第 N 台時，再按一次切回本機
   Ctrl+Alt+0     直接回到本機
   Scroll Lock    依序輪流切換（本機 → 第1台 → 第2台 → … → 本機）
+  Ctrl+Alt+`     開／關正在操控那台的即時畫面（對方要有開放；需要 FFmpeg，見 lan_screen.py）
 
-只用 Python 標準函式庫（ctypes 呼叫 Win32），不需要安裝其他套件，也不需要系統管理員權限。
+除了即時畫面，只用 Python 標準函式庫（ctypes 呼叫 Win32），不需要安裝其他套件，也不需要系統管理員權限。
 Windows 只能當控制端；被控端仍是 Linux 上的 lan_kvm.py（協定與 lan_kvm.py 開頭的說明相同）。
 
 為什麼另寫一個檔案而不是併進 lan_kvm.py：lan_kvm.py 在最上面就需要 evdev 與 Linux 的
@@ -31,6 +32,8 @@ import struct
 import sys
 import threading
 import time
+
+import lan_screen
 
 # ─────────────────────────── 協定（要和 lan_kvm.py 一致） ───────────────────────────
 
@@ -53,6 +56,7 @@ REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES = 0x0B, 0x0C
 BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA = 0x110, 0x111, 0x112, 0x113, 0x114
 KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT = 29, 97, 56, 100
 KEY_SCROLLLOCK = 70
+KEY_GRAVE = 41                       # ` 鍵，在數字 1 的左邊
 CTRL_KEYS = {KEY_LEFTCTRL, KEY_RIGHTCTRL}
 ALT_KEYS = {KEY_LEFTALT, KEY_RIGHTALT}
 # 數字鍵 1..9、0 與數字鍵盤 → 第幾台
@@ -308,6 +312,7 @@ class Target:
 
     def __init__(self, host, password):
         self.host = host
+        self.password = password      # 開即時畫面時要另外連一條線，會再用到
         sock = socket.create_connection((host, TCP_PORT), timeout=5)
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -391,6 +396,9 @@ class WinController:
         self.targets = []
         self.fixed_hosts = []         # 快捷鍵編號固定照這個順序，不受離線影響
         self.active = None            # None = 本機
+        self.last_active = None       # 最近操控過的電腦：在本機時按畫面快捷鍵，就開這一台
+        self.viewer = None            # 開著的即時畫面；一次只開一個
+        self.viewer_busy = threading.Lock()
         self.pending = None           # 等按鍵都放開後才切換：數字、"next"，或 ("toggle", N)
         self.pressed = set()          # 目前按著的鍵與滑鼠鍵（Linux 編號）
         self.vk_of = {}               # Linux 編號 -> Windows 虛擬鍵碼，用來確認按鍵是不是真的還按著
@@ -426,6 +434,9 @@ class WinController:
         return target
 
     def shutdown(self):
+        viewer = self.viewer
+        if viewer:
+            viewer.close()
         with self.lock:
             self._activate(None)
             self.running = False
@@ -515,10 +526,44 @@ class WinController:
         if code == KEY_SCROLLLOCK:
             self.pending = "next"
             return True
+        if code == KEY_GRAVE and self.pressed & CTRL_KEYS and self.pressed & ALT_KEYS:
+            # 連線和開視窗要好幾秒，在掛勾回呼裡做會害掛勾被 Windows 移除
+            threading.Thread(target=self.toggle_screen, daemon=True).start()
+            return True
         if code in NUMBER_KEYS and self.pressed & CTRL_KEYS and self.pressed & ALT_KEYS:
             self.pending = ("toggle", NUMBER_KEYS[code])
             return True
         return False
+
+    def toggle_screen(self):
+        """開或關即時畫面。看的是正在操控的那台；在本機時看最近操控過的，只連了一台就看那台。"""
+        if not self.viewer_busy.acquire(blocking=False):
+            return                    # 上一次還在連線，避免連按時開出好幾個視窗
+        try:
+            with self.lock:
+                target = self.active
+                if target is None and self.last_active in self.targets:
+                    target = self.last_active
+                if target is None and len(self.targets) == 1:
+                    target = self.targets[0]
+                viewer = self.viewer
+            if viewer and not viewer.closed.is_set():
+                viewer.close()
+                if target is None or viewer.host == target.host:
+                    return            # 開著別台的畫面時，按一次就換成現在這台
+            if target is None:
+                self.log("⚠️ 不知道要看哪一台的畫面，請先用 Ctrl+Alt+數字 切過去一次")
+                return
+            self.log(f"📺 正在開啟 {target.name} 的畫面…")
+            try:
+                self.viewer = lan_screen.ScreenViewer(target.host, target.password, self.log).open()
+            except (OSError, RuntimeError, ValueError) as ex:
+                self.log(f"⚠️ 無法開啟 {target.name} 的畫面：{ex}")
+                return
+            if not self.running:
+                self.viewer.close()   # 開到一半程式結束了
+        finally:
+            self.viewer_busy.release()
 
     def _prune_stale(self, current):
         """丟掉其實已經放開、只是放開事件沒收到的鍵。
@@ -573,6 +618,8 @@ class WinController:
                 return
             was_local = self.active is None
             self.active = target
+            if target is not None:
+                self.last_active = target
             self.wheel_acc = {REL_WHEEL: 0, REL_HWHEEL: 0}
             try:
                 if was_local:
@@ -824,7 +871,7 @@ def run_client(hosts, password):
         sys.exit(1)
     for i, h in enumerate(hosts, 1):
         log_line(f"Ctrl+Alt+{i} → {h}")
-    log_line("同一組再按一次或 Ctrl+Alt+0 → 本機，Scroll Lock → 輪流；在本機時按 Ctrl+C 結束")
+    log_line("同一組再按一次或 Ctrl+Alt+0 → 本機，Scroll Lock → 輪流，Ctrl+Alt+` → 開關畫面；在本機時按 Ctrl+C 結束")
     win.set_title("LAN KVM － 操控中：本機")
 
     stop = threading.Event()
