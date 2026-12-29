@@ -13,7 +13,7 @@ LAN KVM 的 Windows 控制端 —— 用 Windows 電腦的鍵盤滑鼠，透過�
   Ctrl+Alt+`     開／關正在操控那台的即時畫面（對方要有開放；需要 FFmpeg，見 lan_screen.py）
 
 除了即時畫面，只用 Python 標準函式庫（ctypes 呼叫 Win32），不需要安裝其他套件，也不需要系統管理員權限。
-Windows 只能當控制端；被控端仍是 Linux 上的 lan_kvm.py（協定與 lan_kvm.py 開頭的說明相同）。
+這個檔案只負責控制端；Windows 被控端是 lan_kvm_win_server.py（協定與 lan_kvm.py 開頭的說明相同）。
 
 為什麼另寫一個檔案而不是併進 lan_kvm.py：lan_kvm.py 在最上面就需要 evdev 與 Linux 的
 /dev/input，Windows 上完全不能載入；硬拆成跨平台會動到已經實測穩定的 Linux 程式碼。

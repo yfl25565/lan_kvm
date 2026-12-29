@@ -1,6 +1,6 @@
 # LAN KVM
 
-用一組鍵盤滑鼠，按快捷鍵輪流操控多台 Linux 電腦。控制端也可以是 Windows（見下方「用 Windows 當控制端」）。透過區網（Wi-Fi 或有線網路）連線。
+用一組鍵盤滑鼠，按快捷鍵輪流操控多台 Linux 電腦。Windows 也可以當控制端或被控端（見下方）。透過區網（Wi-Fi 或有線網路）連線。
 
 支援 X11 與 Wayland（直接讀寫 `/dev/input` 與 `/dev/uinput`）。
 
@@ -75,7 +75,7 @@ systemctl --user restart lan-kvm.service
 
 ## 用 Windows 當控制端
 
-Windows 可以當**控制端**，用它的鍵盤滑鼠操控跑被控端的 Linux 電腦（Windows 不能當被控端）。程式是 `lan_kvm_win.py`，只用 Python 標準函式庫，不需要裝其他套件，也不需要系統管理員權限。
+Windows 可以當**控制端**，用它的鍵盤滑鼠操控跑被控端的 Linux 電腦。程式是 `lan_kvm_win.py`，只用 Python 標準函式庫，不需要裝其他套件，也不需要系統管理員權限。
 
 1. 安裝 Python 3.8 以上：從 python.org 下載，或在 PowerShell 執行 `winget install Python.Python.3.12`。
 2. 取得程式：`git clone https://github.com/yfl25565/lan_kvm.git`，或在 GitHub 上下載 ZIP 解壓縮。
@@ -104,12 +104,26 @@ py lan_kvm_win.py --connect 192.168.1.23 192.168.1.24
 - 前景是用系統管理員身分執行的視窗（例如工作管理員）時，Windows 不讓一般程式攔截鍵盤滑鼠。需要的話，改用「以系統管理員身分執行」開 PowerShell 再執行。
 - 搜尋不到時，多半是 Windows 防火牆或網路設定成「公用」擋住了廣播回應，直接用 `--connect IP` 即可。
 
+## 用 Windows 當被控端
+
+程式是 `lan_kvm_win_server.py`，要和 `lan_kvm_win.py` 放在同一個資料夾。安裝 Python 後，用**系統管理員身分**開 PowerShell 執行（路徑換成自己的 `pythonw.exe`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install_win_server.ps1 -PythonW "C:\Python313\pythonw.exe"
+```
+
+它會設定登入後自動啟動，並在防火牆對同一個區網開放 TCP 24800 與 UDP 24801。第一次啟動會跳出視窗問配對密碼。加上 `-AllowScreen` 會開放即時畫面，加上 `-Remove` 可以取消。
+
+- 重新設定密碼：`python lan_kvm_win_server.py --set-password`，然後重新啟動排程工作「LAN KVM Server」。
+- 紀錄在 `%LOCALAPPDATA%\lan_kvm\server.log`。
+- Windows 不讓它操控登入／鎖定畫面、UAC 確認視窗，以及用系統管理員身分執行的視窗。
+
 ## 即時畫面（開發中）
 
-在 Windows 控制端按 ``Ctrl+Alt+` ``（數字 1 左邊的鍵）開關被控端的畫面。目前只設計給 Windows 被控端，而且還沒有在實機測過。
+在 Windows 控制端按 ``Ctrl+Alt+` ``（數字 1 左邊的鍵）開關被控端的畫面。目前只設計給 Windows 被控端。
 
 - 兩台都要有 Python 3.13 以上和 FFmpeg：`winget install Gyan.FFmpeg.Essentials`
-- 被控端預設不開放畫面，要明確開啟。
+- 被控端預設不開放畫面，執行 `lan_kvm_win_server.py` 時要加 `--allow-screen`。
 - 畫面內容會加密。會自動選用顯示卡編碼，減少 CPU 負擔。
 - 在被控端執行 `py lan_screen.py --check`，可以看哪種擷取方式能用，以及大約占多少 CPU。
 

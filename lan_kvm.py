@@ -49,7 +49,7 @@ except ImportError:
 #      前三則都是一行 JSON。有藍牙功能的舊版會在 result 多帶 links，現在不用，收到就忽略。
 #   2. 之後控制端連續送 EVT（8 bytes）事件。HEARTBEAT_TYPE 是心跳，被控端會原樣回傳；
 #      很舊的版本不會回傳，所以控制端不能用「沒有回應」判斷斷線，而是靠 TCP_USER_TIMEOUT。
-#   lan_kvm_win.py（Windows 控制端）另外實作了同一套協定，改這裡時要一起改。
+#   lan_kvm_win.py、lan_kvm_win_server.py（Windows 控制端、被控端）另外實作了同一套協定，改這裡時要一起改。
 #   3. 有開放即時畫面的被控端會在 hello 多帶 screen，控制端第一則訊息可改送 screen（見 lan_screen.py）。
 #      這個檔案目前不提供畫面，所以不會帶這個欄位。
 APP_ID = "lankvm"
