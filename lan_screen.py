@@ -18,7 +18,9 @@ LAN KVM 的即時畫面 —— 把被控端的螢幕用 H.264 串流到控制端
      密碼不同就握不成，所以這一步同時驗證兩邊，前面不必另外送密碼的 HMAC。
   4. 被控端連續送 H.264，外層預設是 MPEG-TS（給 ffplay），要求 flv 時是 FLV。FLV 每張前面都有長度，
      收到就能馬上解碼；MPEG-TS 要等下一張開始才知道這張結束，所以會慢一到兩張。
-     重新擷取時會在同一條連線上再出現一次 FLV 檔頭。控制端不再送資料，關掉連線就是停止。
+     重新擷取時會在同一條連線上再出現一次 FLV 檔頭。
+     要求帶 "cursor": 1 而且 result 也回 "cursor": 1 時，影片不含游標，游標改用 FLV 的資料標籤
+     （類型 18，內容見 CURSOR）插在影片標籤之間，由觀看端自己畫：滑鼠的手感就不必等擷取和編碼。控制端不再送資料，關掉連線就是停止。
 畫面和鍵鼠各用一條連線：影片塞住時不會拖慢鍵盤滑鼠。
 """
 
@@ -33,6 +35,7 @@ import select
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -47,6 +50,10 @@ PSK_IDENTITY = "lankvm-screen"
 # 送出緩衝刻意設小。Wi-Fi 變慢時資料會塞在緩衝裡，緩衝越大畫面落後越多；
 # 設小時會回頭擋住 ffmpeg，讓它少擷取幾張，而不是越積越久
 SOCKET_BUFFER = 64 * 1024
+# 游標訊息：識別字、x、y（占螢幕的比例，0～65535）、形狀（Windows 標準游標編號，0 = 其他）、是否顯示
+CURSOR = struct.Struct("!5sHHH?")
+CURSOR_MAGIC = b"LKCUR"
+CURSOR_POLL = 0.004                  # 每 4 ms 看一次游標，有變才送
 STALL_TIMEOUT = 10.0                 # 影片這麼久都送不出去，就當作對方斷線
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0   # 不要跳出 ffmpeg 的主控台視窗
 
@@ -184,6 +191,76 @@ def capture_sources(encoder, fps, height, monitor, event=False):
     return sources
 
 
+def cursor_reader():
+    """回傳一個函式，呼叫時給出目前游標的 (x, y, 形狀, 是否顯示)。不支援的系統回傳 None。測試時會換掉。"""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class CURSORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hCursor", wintypes.HANDLE),
+                    ("pt", wintypes.POINT)]
+
+    # 自己開一份 user32，型別宣告才不會和其他檔案用的 ctypes.windll.user32 互相影響
+    user32 = ctypes.WinDLL("user32")
+    user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    user32.LoadCursorW.restype = wintypes.HANDLE
+    user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+    # 標準游標的控制代碼在每個程式裡都相同，所以比對代碼就知道是箭頭、文字游標還是手指
+    shapes = {}
+    for number in (*range(32512, 32517), *range(32642, 32647), *range(32648, 32652)):
+        shapes.setdefault(user32.LoadCursorW(None, ctypes.c_void_p(number)), number)
+    info = CURSORINFO()
+
+    def read():
+        info.cbSize = ctypes.sizeof(CURSORINFO)
+        if not user32.GetCursorInfo(ctypes.byref(info)):
+            return None                   # 鎖定畫面時會失敗
+        w, h = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+        def ratio(v, total):
+            return max(0, min(65535, round(v * 65535 / max(1, total - 1))))
+        return ratio(info.pt.x, w), ratio(info.pt.y, h), shapes.get(info.hCursor, 0), info.flags != 0
+    return read
+
+
+def cursor_tag(state):
+    body = CURSOR.pack(CURSOR_MAGIC, *state)
+    head = b"\x12" + len(body).to_bytes(3, "big") + bytes(7)
+    return head + body + (len(head) + len(body)).to_bytes(4, "big")
+
+
+def without_cursor(args):
+    """把擷取參數改成不畫游標。"""
+    args = [a.replace("draw_mouse=1", "draw_mouse=0") for a in args]
+    if "-draw_mouse" in args:
+        args[args.index("-draw_mouse") + 1] = "0"
+    return args
+
+
+class FlvSplitter:
+    """只放行完整的 FLV 標籤，游標訊息才不會插進一張影像的中間。"""
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data):
+        self.buf += data
+        pos, buf = 0, self.buf
+        while len(buf) - pos >= 13:
+            if buf[pos:pos + 3] == b"FLV":
+                pos += 13
+                continue
+            end = pos + 15 + int.from_bytes(buf[pos + 1:pos + 4], "big")
+            if len(buf) < end:
+                break
+            pos = end
+        out = bytes(buf[:pos])
+        del buf[:pos]
+        return out
+
+
 class RateControl:
     """依 Wi-Fi 的實際速度調整影片流量（Mbps）。
 
@@ -266,6 +343,34 @@ class ScreenServer:
     def hello_fields(self):
         return {} if self.problem() else {"screen": 2}
 
+    def prepare(self):
+        """先選好編碼器、試過「顯示卡直通」，第一次開畫面才不用等。約 2 秒，在另一條執行緒做。"""
+        def work():
+            if self.problem() or not self.busy.acquire(blocking=False):
+                return
+            try:
+                source = self.sources(self.pick_encoder()[0], event=True)[0]
+                if source[0] != DIRECT:
+                    return
+                cmd = self._command(source, 0, self.mbps, "flv")
+                cmd[-1:-1] = ["-frames:v", "1"]
+                res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, timeout=10, creationflags=NO_WINDOW)
+                # 鎖定畫面時每種方法都會失敗，不能因此認定直通不能用；換下一種能用才算
+                if not res.stdout:
+                    cmd = self._command(self.sources(self.encoder[0], event=True)[1], 0, self.mbps, "flv")
+                    cmd[-1:-1] = ["-frames:v", "1"]
+                    self.no_direct = bool(subprocess.run(
+                        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        timeout=10, creationflags=NO_WINDOW).stdout)
+                    if self.no_direct:
+                        self.log("🎞️ 這台不能用顯示卡直通，改用一般擷取")
+            except (OSError, subprocess.SubprocessError) as ex:
+                self.log(f"⚠️ 預先準備畫面時出錯，開畫面時會再試：{ex}")
+            finally:
+                self.busy.release()
+        threading.Thread(target=work, daemon=True).start()
+
     def handle(self, conn, msg, nonce, ip):
         peer = f"{msg.get('name') or '?'}（{ip}）"
         reason = self.problem()
@@ -280,7 +385,9 @@ class ScreenServer:
         try:
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SOCKET_BUFFER)
             conn.settimeout(STALL_TIMEOUT)
-            _send_json(conn, {"type": "result", "ok": True})
+            container = "flv" if msg.get("format") == "flv" else "mpegts"
+            cursor = cursor_reader() if container == "flv" and msg.get("cursor") else None
+            _send_json(conn, {"type": "result", "ok": True, **({"cursor": 1} if cursor else {})})
             try:
                 tls = _tls(conn, self.password, nonce, server_side=True)
             except (ssl.SSLError, ConnectionError) as ex:
@@ -290,7 +397,7 @@ class ScreenServer:
             with tls:
                 self.log(f"📺 {peer} 開始看這台的畫面")
                 try:
-                    self._stream(tls, "flv" if msg.get("format") == "flv" else "mpegts")
+                    self._stream(tls, container, cursor)
                 except OSError as ex:
                     self.log(f"⚠️ 畫面傳送中斷：{ex}")
                 self.log(f"📺 {peer} 停止看畫面")
@@ -339,7 +446,7 @@ class ScreenServer:
             "-output_ts_offset", f"{offset:.3f}", "-flush_packets", "1", *output, "pipe:1",
         ]
 
-    def _stream(self, tls, container="mpegts"):
+    def _stream(self, tls, container="mpegts", cursor=None):
         sources = self.sources(self.pick_encoder()[0], event=container == "flv")
         rate = RateControl(self.mbps)
         started = time.monotonic()
@@ -361,8 +468,26 @@ class ScreenServer:
                 if proc.poll() is None:
                     proc.kill()
 
+        lock = threading.Lock()           # 影片和游標在不同執行緒送，同一條 TLS 連線一次只能一個人寫
+
+        def follow_cursor():
+            last = None
+            try:
+                while not gone.is_set():
+                    state = cursor()
+                    if state and state != last:
+                        with lock:
+                            tls.sendall(cursor_tag(state))
+                        last = state
+                    time.sleep(CURSOR_POLL)
+            except (OSError, ValueError):
+                gone.set()
+
         watcher = threading.Thread(target=watch, daemon=True)
         watcher.start()
+        if cursor:
+            sources = [(name, fps, without_cursor(args), filters) for name, fps, args, filters in sources]
+            threading.Thread(target=follow_cursor, daemon=True).start()
         try:
             while not gone.is_set():
                 source = sources[index]
@@ -373,14 +498,20 @@ class ScreenServer:
                 errors = _keep_errors(proc)
                 sent = 0
                 adjust = False
+                splitter = FlvSplitter() if cursor else None
                 rate.restart()
                 try:
                     while not gone.is_set():
                         data = proc.stdout.read(64 * 1024)
                         if not data:
                             break
+                        if splitter:
+                            data = splitter.feed(data)
+                            if not data:
+                                continue
                         before = time.monotonic()
-                        tls.sendall(data)
+                        with lock:
+                            tls.sendall(data)
                         adjust = rate.add(len(data), time.monotonic() - before)
                         if not sent:
                             self.log(f"🎥 開始擷取畫面（{source[0]}，每秒 {source[1]} 張）")
@@ -472,6 +603,8 @@ class ScreenViewer:
             request = {"type": "screen", "name": HOSTNAME}
             if self.native:
                 request["format"] = "flv"
+                if os.environ.get("LANKVM_CURSOR") != "video":   # 設成 video 時游標跟著影片走，量影片延遲用
+                    request["cursor"] = 1
             _send_json(sock, request)
             result = _read_json(f)
             if not result.get("ok"):
@@ -531,8 +664,17 @@ class ScreenViewer:
         elif code and self.native:
             ScreenViewer.native_broken = True
             self.log(f"⚠️ 低延遲視窗發生錯誤（代碼 {code}），下次改用 ffplay")
+        # 有些安裝方式的 ffplay.exe 只是轉接程式，kill 只關掉轉接的那個，真正的視窗要靠輸入結束才會關。
+        # 放在另一條執行緒：_receive 可能還卡在寫入，這時 close 會等它
+        threading.Thread(target=self._close_input, daemon=True).start()
         self.log(f"📺 {self.name} 的畫面已關閉：{reason}")
         self.on_close()
+
+    def _close_input(self):
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
 
     def close(self):
         if self.proc:

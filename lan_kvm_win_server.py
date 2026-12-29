@@ -505,7 +505,10 @@ def make_screen(password):
         return None
     reason = screen.problem()
     log_line(f"⚠️ 不能開放畫面：{reason}" if reason else "📺 已開放控制端看這台的畫面")
-    return None if reason else screen
+    if reason:
+        return None
+    screen.prepare()
+    return screen
 
 
 def main():
