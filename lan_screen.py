@@ -53,6 +53,7 @@ SOCKET_BUFFER = 64 * 1024
 # 游標訊息：識別字、x、y（占螢幕的比例，0～65535）、形狀（Windows 標準游標編號，0 = 其他）、是否顯示
 CURSOR = struct.Struct("!5sHHH?")
 CURSOR_MAGIC = b"LKCUR"
+BAD_DATA = 4                         # 低延遲視窗的結束代碼：收到的影片資料有誤，可以重新連線
 CURSOR_POLL = 0.004                  # 每 4 ms 看一次游標，有變才送
 STALL_TIMEOUT = 10.0                 # 影片這麼久都送不出去，就當作對方斷線
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0   # 不要跳出 ffmpeg 的主控台視窗
@@ -251,7 +252,7 @@ def without_cursor(args):
 
 
 class FlvSplitter:
-    """只放行完整的 FLV 標籤，游標訊息才不會插進一張影像的中間。"""
+    """只放行完整的 FLV 標籤，游標訊息和重新擷取的檔頭才不會插進一張影像的中間。"""
 
     def __init__(self):
         self.buf = bytearray()
@@ -564,7 +565,8 @@ class ScreenServer:
                                                      current)
                 sent = 0
                 adjust = False
-                splitter = FlvSplitter() if cursor else None
+                # 每次重新擷取都從新的檔頭開始，只送完整的標籤，上一段才不會留下半張讓觀看端錯位
+                splitter = FlvSplitter() if container == "flv" else None
                 rate.restart()
                 try:
                     while proc and not gone.is_set():
@@ -653,6 +655,8 @@ class ScreenViewer:
         self.name = host
         self.sock = self.proc = None
         self.closed = threading.Event()
+        self.finish_lock = threading.Lock()
+        self.retries = 0
 
     def open(self):
         if not available():
@@ -698,60 +702,75 @@ class ScreenViewer:
             raise
         self.log(f"📺 開啟 {self.name} 的畫面（{sock.version()} 加密，{'低延遲視窗' if self.native else 'ffplay'}）")
         errors = _keep_errors(self.proc)
-        threading.Thread(target=self._receive, args=(errors,), daemon=True).start()
-        threading.Thread(target=self._watch_window, daemon=True).start()
+        # 兩條執行緒都記住自己的連線和視窗，自動重開之後舊的那組才不會關到新的
+        threading.Thread(target=self._receive, args=(self.sock, self.proc, errors), daemon=True).start()
+        threading.Thread(target=self._watch_window, args=(self.proc,), daemon=True).start()
         return self
 
-    def _receive(self, errors):
+    def _receive(self, sock, proc, errors):
         reason = "對方已停止傳送"
         try:
             while True:
-                data = self.sock.recv(64 * 1024)
+                data = sock.recv(64 * 1024)
                 if not data:
                     break
                 view = memoryview(data)
                 while view:           # 沒有緩衝的管線一次可能只寫進一部分
-                    view = view[self.proc.stdin.write(view):]
+                    view = view[proc.stdin.write(view):]
         except (OSError, ValueError) as ex:
-            reason = "視窗已關閉" if self.proc.poll() is not None else f"連線中斷（{ex}）"
-            if self.proc.poll() and errors:
-                reason += "：" + " / ".join(errors)
-        self._finish(reason)
+            reason = "視窗已關閉" if proc.poll() is not None else f"連線中斷（{ex}）"
+            if proc.poll() and errors:
+                reason += "：" + " / ".join(list(errors))
+        self._finish(reason, proc)
 
-    def _watch_window(self):
+    def _watch_window(self, proc):
         # 對方畫面沒有資料時 _receive 會停在 recv，使用者按 X 關視窗要靠這裡發現
-        self.proc.wait()
-        self._finish("視窗已關閉")
+        proc.wait()
+        self._finish("視窗已關閉", proc)
 
-    def _finish(self, reason):
-        if self.closed.is_set():
-            return
-        self.closed.set()
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)   # 只 close 的話，另一個執行緒的 recv 不會醒來
-        except OSError:
-            pass
-        code = self.proc.poll()
-        if code is None:
-            self.proc.kill()
-        elif code and self.native:
-            ScreenViewer.native_broken = True
-            self.log(f"⚠️ 低延遲視窗發生錯誤（代碼 {code}），下次改用 ffplay")
-        # 有些安裝方式的 ffplay.exe 只是轉接程式，kill 只關掉轉接的那個，真正的視窗要靠輸入結束才會關。
-        # 放在另一條執行緒：_receive 可能還卡在寫入，這時 close 會等它
-        threading.Thread(target=self._close_input, daemon=True).start()
+    def _finish(self, reason, proc):
+        with self.finish_lock:
+            if self.closed.is_set() or proc is not self.proc:
+                return
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)   # 只 close 的話，另一個執行緒的 recv 不會醒來
+            except OSError:
+                pass
+            code = proc.poll()
+            if code is None:
+                proc.kill()
+            # 有些安裝方式的 ffplay.exe 只是轉接程式，kill 只關掉轉接的那個，真正的視窗要靠輸入結束才會關。
+            # 放在另一條執行緒：_receive 可能還卡在寫入，這時 close 會等它
+            threading.Thread(target=self._close_input, args=(proc,), daemon=True).start()
+            if self.native and code == BAD_DATA and self.retries < 3:
+                # 影片資料錯位時，後面的畫面和游標都不能信，重新連線最乾淨
+                self.retries += 1
+                self.log(f"↻ {self.name} 的畫面資料有誤，重新連線（第 {self.retries} 次）")
+                for _ in range(3):
+                    time.sleep(0.5)       # 等對方發現舊的連線已經關了，不然會說有人在看
+                    try:
+                        self.open()
+                        return
+                    except (OSError, RuntimeError, ValueError) as ex:
+                        reason = f"重新連線失敗（{ex}）"
+            elif code and self.native and code != BAD_DATA:
+                ScreenViewer.native_broken = True
+                self.log(f"⚠️ 低延遲視窗發生錯誤（代碼 {code}），下次改用 ffplay")
+            self.closed.set()
         self.log(f"📺 {self.name} 的畫面已關閉：{reason}")
         self.on_close()
 
-    def _close_input(self):
+    @staticmethod
+    def _close_input(proc):
         try:
-            self.proc.stdin.close()
+            proc.stdin.close()
         except (OSError, ValueError):
             pass
 
     def close(self):
         if self.proc:
-            self._finish("使用者關閉")
+            self.retries = 99             # 正在重新連線時按關閉，不要再開回來
+            self._finish("使用者關閉", self.proc)
 
 
 # ─────────────────────────── 執行 ───────────────────────────

@@ -17,10 +17,11 @@ import threading
 import time
 
 import av
+import av.error
 from av.codec.context import Flags
 from av.video.reformatter import VideoReformatter
 
-from lan_screen import CURSOR, CURSOR_MAGIC
+from lan_screen import BAD_DATA, CURSOR, CURSOR_MAGIC
 
 
 class FlvReader:
@@ -482,7 +483,8 @@ def main():
     window.run()
     if player.error:
         print(f"{type(player.error).__name__}: {player.error}", file=sys.stderr, flush=True)
-        os._exit(1)
+        bad = isinstance(player.error, (ValueError, av.error.InvalidDataError))
+        os._exit(BAD_DATA if bad else 1)
     os._exit(0)                               # 讀取執行緒可能還停在 os.read，不等它
 
 
