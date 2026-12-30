@@ -317,6 +317,37 @@ class Win32Window:
 
     def show(self):
         self.u.ShowWindow(self.hwnd, 1)
+        self.bring_to_front()
+
+    def bring_to_front(self):
+        """開啟時跳到其他視窗前面。
+
+        這個視窗是背景程式（pythonw）開的，而按下快捷鍵時前景是別的程式，Windows 的「前景鎖定」
+        不讓背景程式搶前景，所以只會在工作列閃。兩個做法一起用：
+        1. 暫時設成「永遠在最上層」再取消：不需要前景權限，視窗一定會蓋到其他視窗上面，之後就是普通視窗。
+        2. 把自己的輸入暫時接到目前前景視窗的執行緒，再 SetForegroundWindow：成功的話連鍵盤焦點都會過來。
+        """
+        u, wt, hwnd = self.u, self.wt, self.hwnd
+        u.GetForegroundWindow.restype = wt.HWND
+        u.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.c_void_p]
+        u.GetWindowThreadProcessId.restype = wt.DWORD
+        u.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+        u.SetForegroundWindow.argtypes = [wt.HWND]
+        u.BringWindowToTop.argtypes = [wt.HWND]
+        flags = 0x0001 | 0x0002 | 0x0040        # SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+        u.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0, flags)    # HWND_TOPMOST
+        u.SetWindowPos(hwnd, wt.HWND(-2), 0, 0, 0, 0, flags)    # HWND_NOTOPMOST：回到普通視窗，但留在最前面
+        mine = ctypes.windll.kernel32.GetCurrentThreadId()
+        front = u.GetForegroundWindow()
+        theirs = u.GetWindowThreadProcessId(front, None) if front else 0
+        attached = bool(theirs and theirs != mine and u.AttachThreadInput(mine, theirs, True))
+        try:
+            u.BringWindowToTop(hwnd)
+            ok = u.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                u.AttachThreadInput(mine, theirs, False)
+        self.on_note(f"跳到最前面：{'成功' if ok else '只蓋在最上層，沒有拿到鍵盤焦點'}")
 
     def first_frame(self, width, height):
         """第一張到的時候把視窗調成和畫面一樣大：不用縮放，比較快也比較清楚。"""

@@ -234,6 +234,126 @@ class Win32:
     def set_title(self, text):
         CONSOLE.put("title", text)
 
+    def hide_cursor(self, x, y):
+        """操控遠端時把本機游標藏起來。游標被固定在 (x, y)，在那裡放一個幾乎透明、沒有游標圖案的小視窗。"""
+        # 第一次建立要等另一條執行緒準備好，而這裡是從鍵鼠掛勾的回呼呼叫的（不能卡住），
+        # 所以 run_client 啟動時會先呼叫 prepare_cursor_hider()，這裡通常不必等
+        self.prepare_cursor_hider()
+        self._hider.show(x, y)
+
+    def show_cursor(self):
+        if getattr(self, "_hider", None):
+            self._hider.hide()
+
+    def prepare_cursor_hider(self):
+        if not getattr(self, "_hider", None):
+            self._hider = CursorHider()
+
+
+class CursorHider:
+    """讓本機游標在操控遠端時消失。
+
+    為什麼不用 SetSystemCursor 把系統游標全換成空白：那會改到整個系統，程式當掉或被結束時游標就一直不見，
+    只能登出才會回來。這裡改成在游標底下放一個自己的小視窗，游標在它上面時不畫任何圖案；
+    游標在遠端模式下被固定不動，所以會一直停在這個視窗上。程式不管怎麼結束，視窗都會跟著消失，游標自然恢復。
+    視窗用 WS_EX_NOACTIVATE，不會搶走焦點；幾乎全透明，萬一露出來也看不到。
+    """
+
+    SIZE = 32
+    WM_SETCURSOR, WM_MOUSEACTIVATE = 0x0020, 0x0021
+    WM_APP_SHOW, WM_APP_HIDE = 0x8001, 0x8002
+
+    def __init__(self, log=log_line):
+        self.log = log
+        self.hwnd = None
+        self.ready = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+        self.ready.wait(3)
+
+    def _run(self):
+        from ctypes import wintypes as wt
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", wt.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", wt.HINSTANCE), ("hIcon", wt.HANDLE),
+                        ("hCursor", wt.HANDLE), ("hbrBackground", wt.HANDLE), ("lpszMenuName", wt.LPCWSTR),
+                        ("lpszClassName", wt.LPCWSTR)]
+
+        # 64 位元 Windows 上一定要宣告參數型別，否則控制代碼會被截斷
+        u.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.DefWindowProcW.restype = LRESULT
+        u.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        u.RegisterClassW.restype = wt.ATOM
+        u.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, wt.HWND, wt.HANDLE, wt.HINSTANCE, ctypes.c_void_p]
+        u.CreateWindowExW.restype = wt.HWND
+        u.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.DWORD, ctypes.c_ubyte, wt.DWORD]
+        u.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+        u.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+        u.SetCursor.argtypes = [wt.HANDLE]
+        u.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+        u.DispatchMessageW.restype = LRESULT
+        k.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+        k.GetModuleHandleW.restype = wt.HMODULE
+        half = self.SIZE // 2
+
+        def proc(hwnd, msg, wparam, lparam):
+            if msg == self.WM_SETCURSOR:
+                u.SetCursor(None)         # 游標在這個視窗上時不畫任何圖案
+                return 1
+            if msg == self.WM_MOUSEACTIVATE:
+                return 3                  # MA_NOACTIVATE：被點到也不要變成前景
+            if msg == self.WM_APP_SHOW:
+                x, y = ctypes.c_short(wparam & 0xFFFF).value, ctypes.c_short(lparam & 0xFFFF).value
+                # HWND_TOPMOST；SWP_NOACTIVATE | SWP_SHOWWINDOW
+                u.SetWindowPos(hwnd, wt.HWND(-1), x - half, y - half, self.SIZE, self.SIZE, 0x0010 | 0x0040)
+                return 0
+            if msg == self.WM_APP_HIDE:
+                u.ShowWindow(hwnd, 0)
+                return 0
+            return u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self._proc = WNDPROC(proc)        # 要留著參照，不然會被回收而當掉
+        cls = WNDCLASSW()
+        cls.lpfnWndProc = self._proc
+        cls.hInstance = k.GetModuleHandleW(None)
+        cls.hCursor = None
+        cls.lpszClassName = "LanKvmHideCursor"
+        u.RegisterClassW(ctypes.byref(cls))
+        # WS_EX_TOPMOST | WS_EX_TOOLWINDOW（不出現在工作列）| WS_EX_LAYERED | WS_EX_NOACTIVATE；WS_POPUP
+        self.hwnd = u.CreateWindowExW(0x08 | 0x80 | 0x80000 | 0x08000000, cls.lpszClassName, "LAN KVM",
+                                      0x80000000, 0, 0, self.SIZE, self.SIZE, None, None, cls.hInstance, None)
+        if not self.hwnd:
+            self.log(f"⚠️ 無法建立隱藏游標用的視窗（Windows 錯誤碼 {ctypes.get_last_error()}），本機游標會照常顯示")
+            self.ready.set()
+            return
+        u.SetLayeredWindowAttributes(self.hwnd, 0, 1, 0x02)   # LWA_ALPHA：1/255，看不到但仍接得到滑鼠
+        self.ready.set()
+        msg = wt.MSG()
+        while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            u.DispatchMessageW(ctypes.byref(msg))
+
+    def _send(self, msg, wparam=0, lparam=0):
+        # 用 SendMessageTimeout 等它真的做完（之後才把游標移過去，游標才會落在這個視窗上），
+        # 但最多等 0.2 秒：這是從鍵鼠掛勾的回呼呼叫的，不能卡住
+        if not self.hwnd:
+            return
+        u = ctypes.windll.user32
+        u.SendMessageTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t,
+                                          ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+        u.SendMessageTimeoutW(self.hwnd, msg, wparam, lparam, 0x0002, 200, None)   # SMTO_ABORTIFHUNG
+
+    def show(self, x, y):
+        self._send(self.WM_APP_SHOW, x & 0xFFFF, y & 0xFFFF)
+
+    def hide(self):
+        self._send(self.WM_APP_HIDE)
+
 
 def enable_dpi_awareness():
     """讓座標都是實際像素。沒設定時，放大 125%/150% 的螢幕上滑鼠位移會被換算，遠端游標速度會不對。"""
@@ -640,6 +760,10 @@ class WinController:
         accel, _speed = self.saved_mouse
         self.win.set_mouse_params(((accel[0], accel[1], 0), 10))
         self.center = self.win.screen_center()
+        # 游標固定在中央會擋到視線，所以藏起來。要先放好隱藏用的視窗再把游標移過去，游標才會落在它上面
+        hide = getattr(self.win, "hide_cursor", None)   # 測試用的假 Win32 可能沒有這個
+        if hide:
+            hide(*self.center)
         self.win.set_cursor(*self.center)
 
     def _leave_remote(self):
@@ -647,6 +771,9 @@ class WinController:
             self.win.set_mouse_params(self.saved_mouse)
             self.saved_mouse = None
         self.center = None
+        show = getattr(self.win, "show_cursor", None)
+        if show:
+            show()                        # 先收掉隱藏視窗再移回原位，移過去時游標就會重新畫出來
         if self.saved_cursor:
             self.win.set_cursor(*self.saved_cursor)
             self.saved_cursor = None
@@ -859,6 +986,7 @@ def run_client(hosts, password):
     hosts = list(dict.fromkeys(h.strip() for h in hosts))
     enable_dpi_awareness()
     win = Win32()
+    win.prepare_cursor_hider()        # 先建好，第一次切到遠端時才不必在鍵鼠掛勾裡等
     ctl = WinController(win)
     ctl.fixed_hosts = hosts
     hooks = Hooks(ctl)
